@@ -4047,7 +4047,6 @@ static void d3d12_device_destroy(struct d3d12_device *device)
     vkd3d_private_store_destroy(&device->private_store);
 
     vkd3d_cleanup_format_info(device);
-    vkd3d_memory_info_cleanup(&device->memory_info, device);
     vkd3d_address_binding_tracker_cleanup(&device->address_binding_tracker, device);
     vkd3d_queue_timeline_trace_cleanup(&device->queue_timeline_trace);
     vkd3d_shader_debug_ring_cleanup(&device->debug_ring, device);
@@ -4074,6 +4073,8 @@ static void d3d12_device_destroy(struct d3d12_device *device)
     /* Tear down descriptor global info late, so we catch last minute faults after we drain the queues. */
     vkd3d_descriptor_debug_free_global_info(device->descriptor_qa_global_info, device);
     d3d12_device_cleanup_vendor_hacks(device);
+    /* Every free above is accounted against the memory info, so it must go last. */
+    vkd3d_memory_info_cleanup(&device->memory_info, device);
 
 #ifdef VKD3D_ENABLE_RENDERDOC
     if (vkd3d_renderdoc_active() && vkd3d_renderdoc_global_capture_enabled())
@@ -10922,8 +10923,11 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     if (FAILED(hr = vkd3d_private_store_init(&device->private_store)))
         goto out_free_vk_resources;
 
-    if (FAILED(hr = vkd3d_memory_transfer_queue_init(&device->memory_transfers, device)))
+    if (FAILED(hr = vkd3d_memory_info_init(&device->memory_info, device)))
         goto out_free_private_store;
+
+    if (FAILED(hr = vkd3d_memory_transfer_queue_init(&device->memory_transfers, device)))
+        goto out_cleanup_memory_info;
 
     if (FAILED(hr = vkd3d_memory_allocator_init(&device->memory_allocator, device)))
         goto out_free_memory_transfers;
@@ -10931,11 +10935,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     if (FAILED(hr = vkd3d_init_format_info(device)))
         goto out_free_memory_allocator;
 
-    if (FAILED(hr = vkd3d_memory_info_init(&device->memory_info, device)))
-        goto out_cleanup_format_info;
-
     if (FAILED(hr = vkd3d_global_descriptor_buffer_init(&device->global_descriptor_buffer, device)))
-        goto out_cleanup_memory_info;
+        goto out_cleanup_format_info;
 
     if (FAILED(hr = vkd3d_bindless_state_init(&device->bindless_state, device)))
         goto out_cleanup_global_descriptor_buffer;
@@ -11046,14 +11047,14 @@ out_cleanup_bindless_state:
     vkd3d_bindless_state_cleanup(&device->bindless_state, device);
 out_cleanup_global_descriptor_buffer:
     vkd3d_global_descriptor_buffer_cleanup(&device->global_descriptor_buffer, device);
-out_cleanup_memory_info:
-    vkd3d_memory_info_cleanup(&device->memory_info, device);
 out_cleanup_format_info:
     vkd3d_cleanup_format_info(device);
 out_free_memory_allocator:
     vkd3d_memory_allocator_cleanup(&device->memory_allocator, device);
 out_free_memory_transfers:
     vkd3d_memory_transfer_queue_cleanup(&device->memory_transfers);
+out_cleanup_memory_info:
+    vkd3d_memory_info_cleanup(&device->memory_info, device);
 out_free_private_store:
     vkd3d_private_store_destroy(&device->private_store);
 out_free_vk_resources:
