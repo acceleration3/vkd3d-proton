@@ -18890,24 +18890,24 @@ static void d3d12_command_list_generate_indirect_commands(
             return;
         }
 
-        if (count_buffer)
+        /* The pass writes the count it ran whether or not the device reads it. */
+        if (FAILED(hr = d3d12_command_allocator_allocate_scratch_memory(list->allocator,
+                VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE,
+                sizeof(uint32_t), sizeof(uint32_t),
+                ~0u, &count_allocation)))
         {
-            if (FAILED(hr = d3d12_command_allocator_allocate_scratch_memory(list->allocator,
-                    VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE,
-                    sizeof(uint32_t), sizeof(uint32_t),
-                    ~0u, &count_allocation)))
-            {
-                WARN("Failed to allocate count memory.\n");
-                return;
-            }
+            WARN("Failed to allocate count memory.\n");
+            return;
         }
 
         patch_args.template_va = signature->state_template.dgc.buffer_va;
-        patch_args.translation_va = require_va_translation ? list->indirect_va_table : 0;
+        patch_args.translation_va = require_va_translation ? list->indirect_va_table :
+                list->device->indirect_defaults.identity_table_va;
         patch_args.api_buffer_va = arg_buffer->res.va + arg_buffer_offset;
         patch_args.device_generated_commands_va = stream_allocation.va;
-        patch_args.indirect_count_va = count_buffer ? count_buffer->res.va + count_buffer_offset : 0;
-        patch_args.dst_indirect_count_va = count_buffer ? count_allocation.va : 0;
+        patch_args.indirect_count_va = count_buffer ? count_buffer->res.va + count_buffer_offset :
+                list->device->indirect_defaults.count_va;
+        patch_args.dst_indirect_count_va = count_allocation.va;
         patch_args.api_buffer_word_stride = signature->desc.ByteStride / sizeof(uint32_t);
         patch_args.device_generated_commands_word_stride = signature->state_template.dgc.stride / sizeof(uint32_t);
 
@@ -19377,10 +19377,11 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
     memset(&args, 0, sizeof(args));
     args.setup_va = setup.va;
     args.args_va = arg_buffer->res.va + arg_buffer_offset;
-    args.count_va = count_buffer ? count_buffer->res.va + count_buffer_offset : 0;
+    args.count_va = count_buffer ? count_buffer->res.va + count_buffer_offset : list->device->indirect_defaults.count_va;
     args.draws_va = draws.va;
     args.blocks_va = blocks.va;
-    args.translation_va = list->indirect_va_table;
+    args.translation_va = list->indirect_va_table ? list->indirect_va_table :
+            list->device->indirect_defaults.identity_table_va;
     args.arg_stride_words = signature->desc.ByteStride / sizeof(uint32_t);
     args.block_words = block_stride / sizeof(uint32_t);
     args.op_and_draw_words = signature->emulated.op_count | (uint32_t)(draw_stride / sizeof(uint32_t)) << 16;

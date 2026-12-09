@@ -240,6 +240,71 @@ void vkd3d_null_root_descriptors_cleanup(struct vkd3d_null_root_descriptors *nul
     memset(null_descriptors, 0, sizeof(*null_descriptors));
 }
 
+/* The words behind vkd3d_indirect_defaults, laid out as the passes read them: a count, then a translation table
+ * (cs_va_translation.h) of one range from address 0 over every address to itself. */
+struct vkd3d_indirect_defaults_words
+{
+    uint32_t count;
+    uint32_t pad;
+    struct
+    {
+        uint32_t range_count;
+        uint32_t pad;
+        uint64_t guest;
+        uint64_t bytes;
+        uint64_t host;
+    } identity_table;
+};
+
+HRESULT vkd3d_indirect_defaults_init(struct vkd3d_indirect_defaults *defaults, struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_indirect_defaults_words *words;
+    VkDeviceAddress va;
+    void *mapped;
+    VkResult vr;
+    HRESULT hr;
+
+    memset(defaults, 0, sizeof(*defaults));
+    if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            sizeof(*words), "indirect-defaults", &defaults->buffer)) ||
+            FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, defaults->buffer,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, &defaults->memory)))
+        goto fail;
+
+    if ((vr = VK_CALL(vkMapMemory(device->vk_device, defaults->memory.vk_memory, 0, VK_WHOLE_SIZE, 0, &mapped))) < 0)
+    {
+        hr = hresult_from_vk_result(vr);
+        goto fail;
+    }
+
+    words = mapped;
+    memset(words, 0, sizeof(*words));
+    words->count = UINT32_MAX;
+    words->identity_table.range_count = 1;
+    words->identity_table.bytes = UINT64_MAX;
+    VK_CALL(vkUnmapMemory(device->vk_device, defaults->memory.vk_memory));
+
+    va = vkd3d_get_buffer_device_address(device, defaults->buffer);
+    defaults->count_va = va + offsetof(struct vkd3d_indirect_defaults_words, count);
+    defaults->identity_table_va = va + offsetof(struct vkd3d_indirect_defaults_words, identity_table);
+    return S_OK;
+
+fail:
+    vkd3d_indirect_defaults_cleanup(defaults, device);
+    return hr;
+}
+
+void vkd3d_indirect_defaults_cleanup(struct vkd3d_indirect_defaults *defaults, struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+
+    VK_CALL(vkDestroyBuffer(device->vk_device, defaults->buffer, NULL));
+    vkd3d_free_device_memory(device, &defaults->memory);
+    memset(defaults, 0, sizeof(*defaults));
+}
+
 static inline VkDeviceSize adjust_sparse_buffer_size(VkDeviceSize size)
 {
     /* If we attempt to bind sparse buffer with non-64k pages, we crash drivers.

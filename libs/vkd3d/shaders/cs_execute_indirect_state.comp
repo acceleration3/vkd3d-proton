@@ -54,12 +54,11 @@ const uint OP_UAV_ADDRESS = 7u;
 const uint NO_DESTINATION = 0xffffffffu;
 
 // An application address that maps nowhere binds the device's null range, never address 0 or memory the
-// application does not own.
+// application does not own. translation_va is the embedder's table or one mapping every address to itself.
 uint64_t translate(uint64_t va, out uint64_t room)
 {
-	uint64_t host = va;
-	room = ~0ul;
-	if (uvec2(translation_va) != uvec2(0) && !translate_va(translation_va, va, host, room))
+	uint64_t host;
+	if (!translate_va(translation_va, va, host, room))
 		return null_va(0u);
 	return host;
 }
@@ -70,9 +69,8 @@ void main()
 	if (command >= max_commands)
 		return;
 
-	uint count = max_commands;
-	if (uvec2(count_va) != uvec2(0))
-		count = min(count_va.value, max_commands);
+	// count_va names the application's count or one of UINT32_MAX, never address 0.
+	uint count = min(count_va.value, max_commands);
 
 	uint draw_base = command * draw_words;
 	if (command >= count)

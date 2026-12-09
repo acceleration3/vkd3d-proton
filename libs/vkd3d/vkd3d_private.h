@@ -1360,6 +1360,21 @@ HRESULT vkd3d_null_root_descriptors_init(struct vkd3d_null_root_descriptors *nul
         struct d3d12_device *device);
 void vkd3d_null_root_descriptors_cleanup(struct vkd3d_null_root_descriptors *null_descriptors,
         struct d3d12_device *device);
+
+/* What the ExecuteIndirect patch and emulated state passes read for what a call does not give them: a count of
+ * UINT32_MAX for a call without a count buffer, which leaves the call's maximum, and a translation table mapping
+ * every address to itself for a list without the embedder's. A pass is never handed address 0 with a branch to skip
+ * reading through it, since a compiler may hoist the read above the branch and make the GPU read address 0. */
+struct vkd3d_indirect_defaults
+{
+    VkBuffer buffer;
+    struct vkd3d_device_memory_allocation memory;
+    VkDeviceAddress count_va;
+    VkDeviceAddress identity_table_va;
+};
+
+HRESULT vkd3d_indirect_defaults_init(struct vkd3d_indirect_defaults *defaults, struct d3d12_device *device);
+void vkd3d_indirect_defaults_cleanup(struct vkd3d_indirect_defaults *defaults, struct d3d12_device *device);
 HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,
         const D3D12_RESOURCE_DESC1 *desc,
         UINT num_castable_formats, const DXGI_FORMAT *castable_formats,
@@ -6159,6 +6174,7 @@ struct d3d12_device
     struct vkd3d_memory_allocator memory_allocator;
     struct vkd3d_null_rtas_allocation null_rtas_allocation;
     struct vkd3d_null_root_descriptors null_root_descriptors;
+    struct vkd3d_indirect_defaults indirect_defaults;
 
     struct vkd3d_queue *internal_sparse_queue;
     VkSemaphore sparse_init_timeline;

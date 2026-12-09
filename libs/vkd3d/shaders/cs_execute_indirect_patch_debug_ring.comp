@@ -63,14 +63,11 @@ void main()
 
     Command cmd = commands_va.commands[gl_LocalInvocationIndex];
 
+    // indirect_count_va names the application's count or one of UINT32_MAX, never address 0.
     uint draw_id = gl_WorkGroupID.x;
-    uint max_draws = gl_NumWorkGroups.x;
-    if (any(notEqual(indirect_count_va, uvec2(0))))
-    {
-        max_draws = min(max_draws, IndirectCount(indirect_count_va).count);
-        if (gl_WorkGroupID.x == 0u)
-            dst_indirect_count_va.count = max_draws;
-    }
+    uint max_draws = min(gl_NumWorkGroups.x, IndirectCount(indirect_count_va).count);
+    if (gl_WorkGroupID.x == 0u)
+        dst_indirect_count_va.count = max_draws;
 
     if (debug_tag != 0u && gl_WorkGroupID.x == 0)
         DEBUG_CHANNEL_MSG_UNIFORM(int(max_draws), int(gl_NumWorkGroups.x));

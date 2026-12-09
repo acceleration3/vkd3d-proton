@@ -4073,6 +4073,7 @@ static void d3d12_device_destroy(struct d3d12_device *device)
     d3d12_device_destroy_vkd3d_queues(device);
     VK_CALL(vkDestroySemaphore(device->vk_device, device->sparse_init_timeline, NULL));
     vkd3d_null_rtas_allocation_cleanup(&device->null_rtas_allocation, device);
+    vkd3d_indirect_defaults_cleanup(&device->indirect_defaults, device);
     vkd3d_null_root_descriptors_cleanup(&device->null_root_descriptors, device);
     vkd3d_memory_allocator_cleanup(&device->memory_allocator, device);
     vkd3d_memory_transfer_queue_cleanup(&device->memory_transfers);
@@ -10946,8 +10947,11 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     if (FAILED(hr = vkd3d_null_root_descriptors_init(&device->null_root_descriptors, device)))
         goto out_cleanup_format_info;
 
-    if (FAILED(hr = vkd3d_global_descriptor_buffer_init(&device->global_descriptor_buffer, device)))
+    if (FAILED(hr = vkd3d_indirect_defaults_init(&device->indirect_defaults, device)))
         goto out_cleanup_null_root_descriptors;
+
+    if (FAILED(hr = vkd3d_global_descriptor_buffer_init(&device->global_descriptor_buffer, device)))
+        goto out_cleanup_indirect_defaults;
 
     if (FAILED(hr = vkd3d_bindless_state_init(&device->bindless_state, device)))
         goto out_cleanup_global_descriptor_buffer;
@@ -11058,6 +11062,8 @@ out_cleanup_bindless_state:
     vkd3d_bindless_state_cleanup(&device->bindless_state, device);
 out_cleanup_global_descriptor_buffer:
     vkd3d_global_descriptor_buffer_cleanup(&device->global_descriptor_buffer, device);
+out_cleanup_indirect_defaults:
+    vkd3d_indirect_defaults_cleanup(&device->indirect_defaults, device);
 out_cleanup_null_root_descriptors:
     vkd3d_null_root_descriptors_cleanup(&device->null_root_descriptors, device);
 out_cleanup_format_info:
