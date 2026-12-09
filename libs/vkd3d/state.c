@@ -8443,6 +8443,12 @@ static HRESULT vkd3d_bindless_state_init_heap(struct vkd3d_bindless_state *bindl
         return E_NOTIMPL;
     }
 
+    if (d3d12_device_emulates_line_coverage(device))
+    {
+        INFO("No smooth lines: antialiased lines are emulated over push constants, which the heap path does not have.\n");
+        return E_NOTIMPL;
+    }
+
     if (!device->device_info.descriptor_heap_features.descriptorHeap)
         return E_NOTIMPL;
 
