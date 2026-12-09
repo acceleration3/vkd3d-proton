@@ -152,6 +152,94 @@ HRESULT vkd3d_create_buffer_explicit_usage(struct d3d12_device *device,
     return hresult_from_vk_result(vr);
 }
 
+/* Sparse and never bound, a null root descriptor's range reads zeros and drops writes where the device
+ * is residencyNonResidentStrict, and never faults on any device: 4 GiB covers every 32-bit offset a
+ * shader adds to a root descriptor. A device without sparse residency gets dense zeros covering the
+ * largest constant buffer a root CBV can name. */
+#define VKD3D_NULL_ROOT_DESCRIPTOR_SPARSE_SIZE (4ull << 30)
+#define VKD3D_NULL_ROOT_DESCRIPTOR_DENSE_SIZE (D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16ull)
+
+static HRESULT vkd3d_null_root_descriptor_range_init(struct d3d12_device *device, VkBuffer *vk_buffer,
+        struct vkd3d_device_memory_allocation *memory, VkDeviceAddress *va)
+{
+    const VkPhysicalDeviceFeatures *features = &device->device_info.features2.features;
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkBufferCreateInfo buffer_info;
+    void *mapped;
+    VkResult vr;
+    HRESULT hr;
+
+    memset(memory, 0, sizeof(*memory));
+    memset(&buffer_info, 0, sizeof(buffer_info));
+    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    buffer_info.sharingMode = device->concurrent_queue_family_buffer_count > 1 ?
+            VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+    if (buffer_info.sharingMode == VK_SHARING_MODE_CONCURRENT)
+    {
+        buffer_info.queueFamilyIndexCount = device->concurrent_queue_family_buffer_count;
+        buffer_info.pQueueFamilyIndices = device->concurrent_queue_family_indices_buffer;
+    }
+
+    if (features->sparseBinding && features->sparseResidencyBuffer)
+    {
+        buffer_info.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+        buffer_info.size = min(VKD3D_NULL_ROOT_DESCRIPTOR_SPARSE_SIZE,
+                device->device_info.vulkan_1_3_properties.maxBufferSize);
+    }
+    else
+        buffer_info.size = VKD3D_NULL_ROOT_DESCRIPTOR_DENSE_SIZE;
+
+    if ((vr = VK_CALL(vkCreateBuffer(device->vk_device, &buffer_info, NULL, vk_buffer))) < 0)
+    {
+        ERR("Failed to create null root descriptor buffer, vr %d.\n", vr);
+        *vk_buffer = VK_NULL_HANDLE;
+        return hresult_from_vk_result(vr);
+    }
+
+    if (!(buffer_info.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
+    {
+        if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, *vk_buffer,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, memory)))
+            return hr;
+        if ((vr = VK_CALL(vkMapMemory(device->vk_device, memory->vk_memory, 0, VK_WHOLE_SIZE, 0, &mapped))) < 0)
+            return hresult_from_vk_result(vr);
+        memset(mapped, 0, buffer_info.size);
+        VK_CALL(vkUnmapMemory(device->vk_device, memory->vk_memory));
+    }
+
+    *va = vkd3d_get_buffer_device_address(device, *vk_buffer);
+    return S_OK;
+}
+
+HRESULT vkd3d_null_root_descriptors_init(struct vkd3d_null_root_descriptors *null_descriptors,
+        struct d3d12_device *device)
+{
+    HRESULT hr;
+
+    memset(null_descriptors, 0, sizeof(*null_descriptors));
+    if (FAILED(hr = vkd3d_null_root_descriptor_range_init(device, &null_descriptors->read_buffer,
+            &null_descriptors->read_memory, &null_descriptors->read_va)) ||
+            FAILED(hr = vkd3d_null_root_descriptor_range_init(device, &null_descriptors->write_buffer,
+            &null_descriptors->write_memory, &null_descriptors->write_va)))
+        vkd3d_null_root_descriptors_cleanup(null_descriptors, device);
+    return hr;
+}
+
+void vkd3d_null_root_descriptors_cleanup(struct vkd3d_null_root_descriptors *null_descriptors,
+        struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+
+    VK_CALL(vkDestroyBuffer(device->vk_device, null_descriptors->read_buffer, NULL));
+    VK_CALL(vkDestroyBuffer(device->vk_device, null_descriptors->write_buffer, NULL));
+    vkd3d_free_device_memory(device, &null_descriptors->read_memory);
+    vkd3d_free_device_memory(device, &null_descriptors->write_memory);
+    memset(null_descriptors, 0, sizeof(*null_descriptors));
+}
+
 static inline VkDeviceSize adjust_sparse_buffer_size(VkDeviceSize size)
 {
     /* If we attempt to bind sparse buffer with non-64k pages, we crash drivers.

@@ -1400,6 +1400,18 @@ HRESULT WINAPI DLLEXPORT vkd3d_proton_set_indirect_va_table(ID3D12GraphicsComman
     return vkd3d_set_indirect_va_table(list, table_va);
 }
 
+UINT WINAPI DLLEXPORT vkd3d_proton_get_root_descriptor_vas(ID3D12GraphicsCommandList *list, BOOL compute,
+        UINT64 *vas, UINT capacity)
+{
+    return vkd3d_get_root_descriptor_vas(list, compute, vas, capacity);
+}
+
+HRESULT WINAPI DLLEXPORT vkd3d_proton_get_null_root_descriptor_vas(ID3D12Device *device,
+        UINT64 *read_va, UINT64 *write_va)
+{
+    return vkd3d_get_null_root_descriptor_vas(device, read_va, write_va);
+}
+
 HRESULT WINAPI DLLEXPORT vkd3d_proton_create_exported_heap(ID3D12Device *device, const D3D12_HEAP_DESC *desc,
         int *fd, REFIID iid, void **heap)
 {

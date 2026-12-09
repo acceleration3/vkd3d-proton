@@ -8157,8 +8157,11 @@ static unsigned int d3d12_command_list_fetch_root_descriptor_vas(struct d3d12_co
         struct vkd3d_pipeline_bindings *bindings, union vkd3d_root_parameter_data *dst_data)
 {
     const struct d3d12_root_signature *root_signature = bindings->root_signature;
+    const struct vkd3d_null_root_descriptors *null_descriptors = &list->device->null_root_descriptors;
     uint64_t root_descriptor_mask = root_signature->root_descriptor_raw_va_mask;
+    const struct vkd3d_shader_root_parameter *root_parameter;
     unsigned int va_idx = 0;
+    VkDeviceAddress va;
 
     /* Ignore dirty mask. We'll always update all VAs either via push constants
      * in order to reduce API calls, or an inline uniform buffer in which case
@@ -8166,7 +8169,16 @@ static unsigned int d3d12_command_list_fetch_root_descriptor_vas(struct d3d12_co
     while (root_descriptor_mask)
     {
         unsigned int root_parameter_index = vkd3d_bitmask_iter64(&root_descriptor_mask);
-        dst_data->root_descriptor_vas[va_idx++] = bindings->root_descriptors[root_parameter_index].info.va;
+
+        /* A raw VA is read as is, so a null or never set root descriptor binds the device's null
+         * range instead of address 0, which reads zeros and drops writes like a null descriptor. */
+        if (!(va = bindings->root_descriptors[root_parameter_index].info.va))
+        {
+            root_parameter = root_signature_get_parameter(root_signature, root_parameter_index);
+            va = root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_UAV ?
+                    null_descriptors->write_va : null_descriptors->read_va;
+        }
+        dst_data->root_descriptor_vas[va_idx++] = va;
     }
 
     return va_idx;
@@ -18567,6 +18579,28 @@ enum vkd3d_dgc_mode
     VKD3D_DGC_MODE_PREPROCESS_AND_EXECUTE,
 };
 
+/* A root descriptor argument is a raw VA the application wrote, so it goes through the patch pass,
+ * which binds the device's null range for an argument of 0 where the shader would read address 0. */
+static bool d3d12_command_signature_sets_root_descriptors(const struct d3d12_command_signature *signature)
+{
+    unsigned int i;
+
+    for (i = 0; i < signature->desc.NumArgumentDescs; i++)
+    {
+        switch (signature->desc.pArgumentDescs[i].Type)
+        {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+                return true;
+            default:
+                break;
+        }
+    }
+
+    return false;
+}
+
 static void d3d12_command_list_execute_indirect_state_template_dgc(
         struct d3d12_command_list *list, struct d3d12_command_signature *signature,
         uint32_t max_command_count,
@@ -18671,6 +18705,7 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
     /* Don't try to batch if we have predication since it's just needless complexity.
      * Don't do this on tilers since we'll be introducing more technically unnecessary render pass flushes. */
     if (!list->predication.va && dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL && !list->indirect_va_table &&
+        !d3d12_command_signature_sets_root_descriptors(signature) &&
         !list->device->workarounds.tiler_suspend_resume &&
         !explicit_preprocess && list->state && list->state->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE)
     {
@@ -18758,7 +18793,7 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
     }
 
     if ((signature->state_template.dgc.stride != signature->desc.ByteStride && max_command_count > 1) ||
-            patch_args.debug_tag || require_va_translation)
+            patch_args.debug_tag || require_va_translation || d3d12_command_signature_sets_root_descriptors(signature))
     {
         require_patch = true;
     }
@@ -19194,7 +19229,8 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
         block_stride += VKD3D_INDIRECT_STATE_PULL_BYTES;
 
     if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator, VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD,
-            block_stride + signature->emulated.op_count * 4 * sizeof(uint32_t), 16, ~0u, &setup) ||
+            block_stride + signature->emulated.op_count * 4 * sizeof(uint32_t) + 2 * sizeof(VkDeviceAddress),
+            16, ~0u, &setup) ||
         !d3d12_command_allocator_allocate_scratch_memory(list->allocator, VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE,
             (VkDeviceSize)draw_stride * max_command_count, sizeof(uint32_t), ~0u, &draws) ||
         !d3d12_command_allocator_allocate_scratch_memory(list->allocator, VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE,
@@ -19213,9 +19249,14 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
     for (i = 0; i < signature->emulated.op_count; i++)
     {
         op = words[4 * i];
-        if ((op >= 3 && words[4 * i + 2] != UINT32_MAX) || op == 4 || op == 5)
+        if (((op == 3 || op == 6) && words[4 * i + 2] != UINT32_MAX) || op == 4 || op == 5)
             words[4 * i + 2] += vertex_table_word;
     }
+
+    /* The device's null ranges follow the ops, since the pass's push constants are full. */
+    words += 4 * signature->emulated.op_count;
+    memcpy(words, &list->device->null_root_descriptors.read_va, sizeof(VkDeviceAddress));
+    memcpy(words + 2, &list->device->null_root_descriptors.write_va, sizeof(VkDeviceAddress));
 
     d3d12_command_list_end_current_render_pass(list, false);
     d3d12_command_list_end_transfer_batch(list, false);
@@ -27714,11 +27755,20 @@ struct vkd3d_patch_command
     uint32_t dst_offset;
 };
 
+/* The patch pass's template: the device's null ranges, then one command per patched word. The null
+ * ranges live here because the pass's push constants are full. */
+struct vkd3d_patch_template_header
+{
+    VkDeviceAddress null_read_va;
+    VkDeviceAddress null_write_va;
+};
+
 static HRESULT d3d12_command_signature_init_patch_commands_buffer(struct d3d12_command_signature *signature,
         struct d3d12_device *device,
         const struct vkd3d_patch_command *commands, size_t command_count)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_patch_template_header header;
     D3D12_RESOURCE_DESC1 buffer_desc;
     D3D12_HEAP_PROPERTIES heap_info;
     HRESULT hr = S_OK;
@@ -27730,7 +27780,7 @@ static HRESULT d3d12_command_signature_init_patch_commands_buffer(struct d3d12_c
             D3D12_HEAP_TYPE_GPU_UPLOAD : D3D12_HEAP_TYPE_UPLOAD;
     memset(&buffer_desc, 0, sizeof(buffer_desc));
     buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    buffer_desc.Width = command_count * sizeof(struct vkd3d_patch_command);
+    buffer_desc.Width = sizeof(struct vkd3d_patch_template_header) + command_count * sizeof(struct vkd3d_patch_command);
     buffer_desc.Height = 1;
     buffer_desc.DepthOrArraySize = 1;
     buffer_desc.SampleDesc.Count = 1;
@@ -27753,7 +27803,10 @@ static HRESULT d3d12_command_signature_init_patch_commands_buffer(struct d3d12_c
             0, VK_WHOLE_SIZE, 0, (void**)&ptr))))
         return hr;
 
-    memcpy(ptr, commands, command_count * sizeof(struct vkd3d_patch_command));
+    header.null_read_va = device->null_root_descriptors.read_va;
+    header.null_write_va = device->null_root_descriptors.write_va;
+    memcpy(ptr, &header, sizeof(header));
+    memcpy((uint8_t *)ptr + sizeof(header), commands, command_count * sizeof(struct vkd3d_patch_command));
     VK_CALL(vkUnmapMemory(device->vk_device, signature->state_template.dgc.memory.vk_memory));
 
     return hr;
@@ -27966,6 +28019,12 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
         VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_VA_HI,
     };
 
+    static const enum vkd3d_patch_command_token uav_va_types[] =
+    {
+        VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_UAV_VA_LO,
+        VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_UAV_VA_HI,
+    };
+
     bind_point_layout = d3d12_root_signature_get_layout(root_signature, signature->pipeline_type);
     push_data_token = d3d12_device_use_descriptor_heap(device) ?
             VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_DATA_EXT :
@@ -28067,9 +28126,11 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
                 stream_stride += pc_token->updateRange.size;
                 dst_word_offset = token.offset / sizeof(uint32_t);
 
-                /* Simply patch by copying U32s. Need to handle unaligned U32s since everything is tightly packed. */
+                /* Simply patch by copying U32s. Need to handle unaligned U32s since everything is tightly packed.
+                 * The patch pass binds the null range for a root descriptor argument of 0, as for a direct one. */
                 generic_u32_copy_count = sizeof(VkDeviceAddress) / sizeof(uint32_t);
-                generic_u32_copy_types = va_types;
+                generic_u32_copy_types = argument_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW ?
+                        uav_va_types : va_types;
                 break;
 
             case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
@@ -28260,7 +28321,7 @@ static bool d3d12_command_signature_init_emulated_state(struct d3d12_command_sig
                 if (!(root_signature->root_descriptor_raw_va_mask & (1ull << argument->ConstantBufferView.RootParameterIndex)))
                     return false;
                 root_parameter = root_signature_get_parameter(root_signature, argument->ConstantBufferView.RootParameterIndex);
-                ops[op + 0] = 2;
+                ops[op + 0] = argument->Type == D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW ? 7 : 2;
                 ops[op + 1] = src_word;
                 ops[op + 2] = 2 * root_parameter->descriptor.raw_va_root_descriptor_index;
                 ops[op + 3] = 2;
@@ -28610,5 +28671,36 @@ HRESULT vkd3d_set_indirect_va_table(ID3D12GraphicsCommandList *iface, UINT64 tab
         return E_INVALIDARG;
     list = impl_from_ID3D12GraphicsCommandList((d3d12_command_list_iface *)iface);
     list->indirect_va_table = table_va;
+    return S_OK;
+}
+
+UINT vkd3d_get_root_descriptor_vas(ID3D12GraphicsCommandList *iface, BOOL compute, UINT64 *vas, UINT capacity)
+{
+    struct vkd3d_pipeline_bindings *bindings;
+    union vkd3d_root_parameter_data data;
+    struct d3d12_command_list *list;
+    unsigned int count, i;
+
+    if (!iface)
+        return 0;
+    list = impl_from_ID3D12GraphicsCommandList((d3d12_command_list_iface *)iface);
+    bindings = compute ? &list->compute_bindings : &list->graphics_bindings;
+    if (!bindings->root_signature)
+        return 0;
+    count = d3d12_command_list_fetch_root_descriptor_vas(list, bindings, &data);
+    for (i = 0; i < count && i < capacity; i++)
+        vas[i] = data.root_descriptor_vas[i];
+    return count;
+}
+
+HRESULT vkd3d_get_null_root_descriptor_vas(ID3D12Device *iface, UINT64 *read_va, UINT64 *write_va)
+{
+    struct d3d12_device *device;
+
+    if (!iface || !read_va || !write_va)
+        return E_INVALIDARG;
+    device = impl_from_ID3D12Device((d3d12_device_iface *)iface);
+    *read_va = device->null_root_descriptors.read_va;
+    *write_va = device->null_root_descriptors.write_va;
     return S_OK;
 }

@@ -170,10 +170,16 @@ HRESULT vkd3d_export_fence(ID3D12Fence *fence, int *fd);
 
 /* The address of a table that maps application GPU virtual addresses in
  * ExecuteIndirect argument buffers to device addresses, or 0 for none:
- * u32 count, u32 pad, u64 address used for an unmapped argument, then count
- * ranges of {u64 application address, u64 bytes, u64 device address} sorted
- * by application address. */
+ * u32 count, u32 pad, then count ranges of {u64 application address,
+ * u64 bytes, u64 device address} sorted by application address. An address
+ * outside every range binds what a null view of its kind binds. */
 HRESULT vkd3d_set_indirect_va_table(ID3D12GraphicsCommandList *list, UINT64 table_va);
+
+/* For tests: the raw VA root descriptors a draw (or, with compute, a
+ * dispatch) recorded now would bind, in root parameter order, and the device
+ * ranges a null or never set one binds instead of address 0. */
+UINT vkd3d_get_root_descriptor_vas(ID3D12GraphicsCommandList *list, BOOL compute, UINT64 *vas, UINT capacity);
+HRESULT vkd3d_get_null_root_descriptor_vas(ID3D12Device *device, UINT64 *read_va, UINT64 *write_va);
 
 HRESULT vkd3d_serialize_root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc,
         D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob **blob, ID3DBlob **error_blob);

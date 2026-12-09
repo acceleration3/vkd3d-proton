@@ -2,6 +2,8 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "cs_va_translation.h"
 
 layout(local_size_x = 64) in;
 
@@ -15,20 +17,6 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Ou
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Count {
 	uint value;
-};
-
-struct TranslationRange
-{
-	uint64_t guest;
-	uint64_t bytes;
-	uint64_t host;
-};
-
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Translation {
-	uint count;
-	uint pad;
-	uint64_t unmapped;
-	TranslationRange ranges[];
 };
 
 layout(push_constant) uniform Registers
@@ -48,6 +36,13 @@ layout(push_constant) uniform Registers
 #define op_count (op_and_draw_words & 0xffffu)
 #define draw_words (op_and_draw_words >> 16u)
 
+// The device's null ranges follow the ops in the setup words.
+uint64_t null_va(uint which)
+{
+	uint at = block_words + 4u * op_count + 2u * which;
+	return uint64_t(setup_va.values[at]) | (uint64_t(setup_va.values[at + 1u]) << 32);
+}
+
 const uint OP_COPY = 0u;
 const uint OP_INDEX = 1u;
 const uint OP_ADDRESS = 2u;
@@ -55,38 +50,18 @@ const uint OP_DRAW = 3u;
 const uint OP_VERTEX_VIEW = 4u;
 const uint OP_INDEX_VIEW = 5u;
 const uint OP_DRAW_PULLED = 6u;
+const uint OP_UAV_ADDRESS = 7u;
 const uint NO_DESTINATION = 0xffffffffu;
 
+// An application address that maps nowhere binds the device's null range, never address 0 or memory the
+// application does not own.
 uint64_t translate(uint64_t va, out uint64_t room)
 {
+	uint64_t host = va;
 	room = ~0ul;
-	if (uvec2(translation_va) == uvec2(0))
-		return va;
-
-	uint lo_index = 0u;
-	uint hi_index = translation_va.count;
-	while (lo_index < hi_index)
-	{
-		uint mid = (lo_index + hi_index) >> 1u;
-		if (translation_va.ranges[mid].guest <= va)
-			lo_index = mid + 1u;
-		else
-			hi_index = mid;
-	}
-
-	if (lo_index != 0u)
-	{
-		TranslationRange range = translation_va.ranges[lo_index - 1u];
-		uint64_t into = va - range.guest;
-		if (into < range.bytes)
-		{
-			room = range.bytes - into;
-			return range.host + into;
-		}
-	}
-
-	room = 0ul;
-	return translation_va.unmapped;
+	if (uvec2(translation_va) != uvec2(0) && !translate_va(translation_va, va, host, room))
+		return null_va(0u);
+	return host;
 }
 
 void main()
@@ -130,11 +105,14 @@ void main()
 		{
 			blocks_va.values[dst_base + dst] = command;
 		}
-		else if (type == OP_ADDRESS)
+		else if (type == OP_ADDRESS || type == OP_UAV_ADDRESS)
 		{
+			// A root descriptor of 0, or one that maps nowhere, binds the null range a direct one binds.
 			uint64_t va = uint64_t(args_va.values[src_base + src]) | (uint64_t(args_va.values[src_base + src + 1u]) << 32);
 			uint64_t room;
 			uint64_t host = translate(va, room);
+			if (va == 0ul || room == 0ul)
+				host = null_va(type == OP_UAV_ADDRESS ? 1u : 0u);
 			blocks_va.values[dst_base + dst] = uint(host & 0xfffffffful);
 			blocks_va.values[dst_base + dst + 1u] = uint(host >> 32);
 		}

@@ -2,22 +2,10 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "cs_va_translation.h"
 
 layout(local_size_x = 64) in;
-
-struct TranslationRange
-{
-	uint64_t guest;
-	uint64_t bytes;
-	uint64_t host;
-};
-
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Translation {
-	uint count;
-	uint pad;
-	uint64_t unmapped;
-	TranslationRange ranges[];
-};
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Instances {
 	uint words[];
@@ -47,27 +35,11 @@ void main()
 		output_va.words[base + i] = source_va.words[base + i];
 
 	uint64_t va = uint64_t(source_va.words[base + 14u]) | (uint64_t(source_va.words[base + 15u]) << 32);
+	// An instance whose bottom level structure maps nowhere gets 0, which makes it inactive as one naming 0 is.
 	uint64_t host = 0ul;
+	uint64_t room;
 	if (va != 0ul)
-	{
-		uint lo_index = 0u;
-		uint hi_index = translation_va.count;
-		while (lo_index < hi_index)
-		{
-			uint mid = (lo_index + hi_index) >> 1u;
-			if (translation_va.ranges[mid].guest <= va)
-				lo_index = mid + 1u;
-			else
-				hi_index = mid;
-		}
-		if (lo_index != 0u)
-		{
-			TranslationRange range = translation_va.ranges[lo_index - 1u];
-			uint64_t into = va - range.guest;
-			if (into < range.bytes)
-				host = range.host + into;
-		}
-	}
+		translate_va(translation_va, va, host, room);
 	output_va.words[base + 14u] = uint(host & 0xfffffffful);
 	output_va.words[base + 15u] = uint(host >> 32);
 }

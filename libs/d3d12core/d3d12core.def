@@ -11,4 +11,6 @@ EXPORTS
     vkd3d_proton_export_image
     vkd3d_proton_export_fence
     vkd3d_proton_set_indirect_va_table
+    vkd3d_proton_get_root_descriptor_vas
+    vkd3d_proton_get_null_root_descriptor_vas
     D3D12SDKVersion DATA PRIVATE

@@ -1342,6 +1342,24 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
         const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer);
 HRESULT vkd3d_create_buffer_explicit_usage(struct d3d12_device *device,
         VkBufferUsageFlags2KHR vk_usage, VkDeviceSize vk_size, const char *tag, VkBuffer *vk_buffer);
+
+/* What a raw VA root descriptor that is null or was never set binds: a range that reads zeros and a
+ * separate range that takes writes, so a shader that reads or writes through it touches no other
+ * memory and never makes the GPU access address 0, as a null push descriptor never does. */
+struct vkd3d_null_root_descriptors
+{
+    VkBuffer read_buffer;
+    VkBuffer write_buffer;
+    struct vkd3d_device_memory_allocation read_memory;
+    struct vkd3d_device_memory_allocation write_memory;
+    VkDeviceAddress read_va;
+    VkDeviceAddress write_va;
+};
+
+HRESULT vkd3d_null_root_descriptors_init(struct vkd3d_null_root_descriptors *null_descriptors,
+        struct d3d12_device *device);
+void vkd3d_null_root_descriptors_cleanup(struct vkd3d_null_root_descriptors *null_descriptors,
+        struct d3d12_device *device);
 HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,
         const D3D12_RESOURCE_DESC1 *desc,
         UINT num_castable_formats, const DXGI_FORMAT *castable_formats,
@@ -4080,6 +4098,8 @@ enum vkd3d_patch_command_token
     VKD3D_PATCH_COMMAND_TOKEN_COPY_MESH_TASKS_X = 18,
     VKD3D_PATCH_COMMAND_TOKEN_COPY_MESH_TASKS_Y = 19,
     VKD3D_PATCH_COMMAND_TOKEN_COPY_MESH_TASKS_Z = 20,
+    VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_UAV_VA_LO = 21,
+    VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_UAV_VA_HI = 22,
     VKD3D_PATCH_COMMAND_INT_MAX = 0x7fffffff
 };
 
@@ -6110,6 +6130,7 @@ struct d3d12_device
     struct vkd3d_memory_transfer_queue memory_transfers;
     struct vkd3d_memory_allocator memory_allocator;
     struct vkd3d_null_rtas_allocation null_rtas_allocation;
+    struct vkd3d_null_root_descriptors null_root_descriptors;
 
     struct vkd3d_queue *internal_sparse_queue;
     VkSemaphore sparse_init_timeline;

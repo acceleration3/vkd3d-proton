@@ -1,6 +1,7 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_GOOGLE_include_directive : require
 #include "../../../include/shader-debug/debug_channel.h"
 
@@ -13,8 +14,11 @@ struct Command
 	uint dst_offset;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Commands
+// The device's null ranges, then one command per patched word.
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Commands
 {
+	uint64_t null_read_va;
+	uint64_t null_write_va;
 	Command commands[];
 };
 
@@ -34,6 +38,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer In
 	uint count;
 };
 
+#include "cs_execute_indirect_patch_word.h"
+
 layout(push_constant) uniform Registers
 {
 	Commands commands_va;
@@ -46,7 +52,8 @@ layout(push_constant) uniform Registers
 
 	// Debug metadata here
 	uint debug_tag;
-    uint implicit_instance;
+	uint implicit_instance;
+	Translation translation_va;
 };
 
 void main()
@@ -73,7 +80,8 @@ void main()
         uint src_offset = src_stride * draw_id + cmd.src_offset;
         uint dst_offset = dst_stride * draw_id + cmd.dst_offset;
 
-        uint src_value = src_buffer_va.values[src_offset];
+        uint src_value = patch_word(cmd.type, src_buffer_va, src_offset, translation_va,
+                commands_va.null_read_va, commands_va.null_write_va);
 
         if (debug_tag != 0u)
             DEBUG_CHANNEL_MSG(cmd.type, dst_offset, src_offset, src_value);
