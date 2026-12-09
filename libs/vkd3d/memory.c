@@ -862,7 +862,21 @@ static HRESULT vkd3d_select_memory_flags(struct d3d12_device *device, const D3D1
     return S_OK;
 }
 
-static HRESULT vkd3d_create_global_buffer(struct d3d12_device *device, VkDeviceSize size, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, VkBuffer *vk_buffer)
+/* The handle type the memory of an allocation is imported or exported by, which every buffer bound to it names
+ * (VUID-VkBindBufferMemoryInfo-memory-02985 for an import, -02726 for an export): a dma-buf for memory imported
+ * from or exported as an fd, a host allocation for memory imported from a host pointer, as
+ * vkd3d_memory_allocation_init obtains it. */
+static VkExternalMemoryHandleTypeFlags vkd3d_allocation_handle_types(const struct vkd3d_allocate_memory_info *info)
+{
+    if (info->export_dma_buf || (info->host_ptr && info->has_import_fd))
+        return VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    if (info->host_ptr || (info->heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH))
+        return VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    return 0;
+}
+
+static HRESULT vkd3d_create_global_buffer(struct d3d12_device *device, VkDeviceSize size, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        VkExternalMemoryHandleTypeFlags handle_types, VkBuffer *vk_buffer)
 {
     D3D12_RESOURCE_DESC1 resource_desc;
 
@@ -875,14 +889,12 @@ static HRESULT vkd3d_create_global_buffer(struct d3d12_device *device, VkDeviceS
     resource_desc.SampleDesc.Count = 1;
     resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
-    if (heap_flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)
-        resource_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
-
     if (heap_properties->Type != D3D12_HEAP_TYPE_UPLOAD &&
             heap_properties->Type != D3D12_HEAP_TYPE_READBACK)
         resource_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-    return vkd3d_create_buffer(device, heap_properties, heap_flags, &resource_desc, "global-buffer", vk_buffer);
+    return vkd3d_create_external_buffer(device, heap_properties, heap_flags, &resource_desc, handle_types,
+            "global-buffer", vk_buffer);
 }
 
 static void vkd3d_report_memory_budget(struct d3d12_device *device)
@@ -1611,8 +1623,9 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
             /* If we only need specific buffer usages (used purely to clear memory for example),
              * we can relax buffer usage and help tools. If we only use TRANSFER usage, it's trivial
              * to prove if a VkBuffer has ever been used. With BDA and bindless, not so much ... */
-            if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device,
+            if (FAILED(hr = vkd3d_create_external_buffer_explicit_usage(device,
                     info->explicit_global_buffer_usage,
+                    vkd3d_allocation_handle_types(info),
                     padded_memory_requirement_size,
                     "explicit-usage-global-buffer",
                     &allocation->resource.vk_buffer)))
@@ -1627,7 +1640,8 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
              * and derive the exact memory requirements from that. Any buffer
              * resources are just going to use this buffer with an offset. */
             if (FAILED(hr = vkd3d_create_global_buffer(device, padded_memory_requirement_size,
-                    &info->heap_properties, info->heap_flags, &allocation->resource.vk_buffer)))
+                    &info->heap_properties, info->heap_flags, vkd3d_allocation_handle_types(info),
+                    &allocation->resource.vk_buffer)))
                 return hr;
         }
 

@@ -103,7 +103,15 @@ VkSampleCountFlagBits vk_samples_from_dxgi_sample_desc(const DXGI_SAMPLE_DESC *d
 HRESULT vkd3d_create_buffer_explicit_usage(struct d3d12_device *device,
         VkBufferUsageFlags2KHR vk_usage_flags, VkDeviceSize size, const char *tag, VkBuffer *vk_buffer)
 {
+    return vkd3d_create_external_buffer_explicit_usage(device, vk_usage_flags, 0, size, tag, vk_buffer);
+}
+
+HRESULT vkd3d_create_external_buffer_explicit_usage(struct d3d12_device *device,
+        VkBufferUsageFlags2KHR vk_usage_flags, VkExternalMemoryHandleTypeFlags handle_types,
+        VkDeviceSize size, const char *tag, VkBuffer *vk_buffer)
+{
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkExternalMemoryBufferCreateInfo external_info;
     VkBufferUsageFlags2CreateInfoKHR flags2;
     VkBufferCreateInfo buffer_info;
     VkResult vr;
@@ -116,6 +124,14 @@ HRESULT vkd3d_create_buffer_explicit_usage(struct d3d12_device *device,
     flags2.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR;
     flags2.usage = vk_usage_flags;
     vk_prepend_struct(&buffer_info, &flags2);
+
+    if (handle_types)
+    {
+        external_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        external_info.pNext = NULL;
+        external_info.handleTypes = handle_types;
+        vk_prepend_struct(&buffer_info, &external_info);
+    }
 
     /* Buffers have implicit SIMULTANEOUS_USAGE rules, which imply some level of CONCURRENT access.
      * We'll need to use CONCURRENT here to be fully spec compliant. */
@@ -325,6 +341,17 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer)
 {
+    /* External host memory is the only way for us to do CROSS_ADAPTER. */
+    return vkd3d_create_external_buffer(device, heap_properties, heap_flags, desc,
+            (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT : 0,
+            tag, vk_buffer);
+}
+
+HRESULT vkd3d_create_external_buffer(struct d3d12_device *device,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        const D3D12_RESOURCE_DESC1 *desc, VkExternalMemoryHandleTypeFlags handle_types,
+        const char *tag, VkBuffer *vk_buffer)
+{
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkBufferDeviceAddressAlignmentAllocateInfoVALVE alignment_info;
     VkExternalMemoryBufferCreateInfo external_info;
@@ -340,13 +367,11 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
     buffer_info.flags = 0;
     buffer_info.size = desc->Width;
 
-    /* This is only used by OpenExistingHeapFrom*,
-     * and external host memory is the only way for us to do CROSS_ADAPTER. */
-    if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)
+    if (handle_types)
     {
         external_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
         external_info.pNext = NULL;
-        external_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        external_info.handleTypes = handle_types;
         vk_prepend_struct(&buffer_info, &external_info);
     }
 
