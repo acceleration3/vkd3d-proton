@@ -37,11 +37,16 @@ layout(push_constant) uniform Registers
 #define op_count (op_and_draw_words & 0xffffu)
 #define draw_words (op_and_draw_words >> 16u)
 
-// The device's null ranges follow the ops in the setup words.
-uint64_t null_va(uint which)
+// The device's null ranges, then the predicate, follow the ops in the setup words.
+uint64_t setup_address(uint which)
 {
 	uint at = block_words + 4u * op_count + 2u * which;
 	return uint64_t(setup_va.values[at]) | (uint64_t(setup_va.values[at + 1u]) << 32);
+}
+
+uint64_t null_va(uint which)
+{
+	return setup_address(which);
 }
 
 const uint OP_COPY = 0u;
@@ -71,8 +76,10 @@ void main()
 	if (command >= max_commands)
 		return;
 
-	// count_va names the application's count or one of UINT32_MAX, never address 0.
-	uint count = min(count_va.value, max_commands);
+	// count_va names the application's count or one of UINT32_MAX, and the predicate the list's resolved one or one
+	// of 1, never address 0. A predicate of 0 runs no command.
+	Count predicate = Count(setup_address(2u));
+	uint count = predicate.value != 0u ? min(count_va.value, max_commands) : 0u;
 
 	uint draw_base = command * draw_words;
 	if (command >= count)

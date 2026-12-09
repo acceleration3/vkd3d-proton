@@ -19364,8 +19364,7 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
     pulled_indices = signature->emulated.mode == VKD3D_INDIRECT_STATE_PULL_INDICES;
     layout = root_signature ? d3d12_root_signature_get_layout(root_signature, signature->pipeline_type) : NULL;
 
-    if (list->predication.fallback_enabled || !layout || !list->state ||
-            list->state->pipeline_type != signature->pipeline_type ||
+    if (!layout || !list->state || list->state->pipeline_type != signature->pipeline_type ||
             !layout->vk_push_stages ||
             layout->push_constant_range.size < sizeof(VkDeviceAddress) ||
             (signature->emulated.root_bytes && layout->push_constant_range.size != signature->emulated.root_bytes) ||
@@ -19390,7 +19389,7 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
         block_stride += VKD3D_INDIRECT_STATE_PULL_BYTES;
 
     if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator, VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD,
-            block_stride + signature->emulated.op_count * 4 * sizeof(uint32_t) + 2 * sizeof(VkDeviceAddress),
+            block_stride + signature->emulated.op_count * 4 * sizeof(uint32_t) + 3 * sizeof(VkDeviceAddress),
             16, ~0u, &setup) ||
         !d3d12_command_allocator_allocate_scratch_memory(list->allocator, VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE,
             (VkDeviceSize)draw_stride * max_command_count, sizeof(uint32_t), ~0u, &draws) ||
@@ -19414,10 +19413,15 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
             words[4 * i + 2] += vertex_table_word;
     }
 
-    /* The device's null ranges follow the ops, since the pass's push constants are full. */
+    /* The device's null ranges and the predicate follow the ops, since the pass's push constants are full. Without
+     * conditional rendering the predicate is the list's resolved one, which the pass folds into the count as the
+     * patch pass of device generated commands does; otherwise conditional rendering skips the calls and the
+     * predicate is one of 1. */
     words += 4 * signature->emulated.op_count;
     memcpy(words, &list->device->null_root_descriptors.read_va, sizeof(VkDeviceAddress));
     memcpy(words + 2, &list->device->null_root_descriptors.write_va, sizeof(VkDeviceAddress));
+    memcpy(words + 4, list->predication.fallback_enabled ? &list->predication.va :
+            &list->device->indirect_defaults.predicate_va, sizeof(VkDeviceAddress));
 
     d3d12_command_list_end_current_render_pass(list, false);
     d3d12_command_list_end_transfer_batch(list, false);
