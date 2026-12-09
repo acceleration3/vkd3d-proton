@@ -1022,6 +1022,20 @@ bool d3d12_device_emulates_line_coverage(struct d3d12_device *device)
             device->device_info.features2.features.geometryShader;
 }
 
+/* Without conservative rasterization, a forced sample count the device cannot rasterize without attachments is
+ * rasterized at one sample on triangles a geometry stage grows by half a pixel, so that every pixel with a covered
+ * sample of the pattern runs the pixel shader. */
+bool d3d12_device_dilates_coverage(struct d3d12_device *device)
+{
+    return !device->vk_info.EXT_conservative_rasterization &&
+            device->device_info.features2.features.geometryShader;
+}
+
+bool d3d12_device_pushes_viewport_size(struct d3d12_device *device)
+{
+    return d3d12_device_emulates_line_coverage(device) || d3d12_device_dilates_coverage(device);
+}
+
 BOOL vkd3d_uses_descriptor_heap(ID3D12Device *iface)
 {
     return iface && d3d12_device_use_descriptor_heap(impl_from_ID3D12Device((d3d12_device_iface *)iface));
@@ -2633,6 +2647,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
             features->sparseResidencyBuffer = VK_FALSE;
         if (strstr(withheld, "conditionalRendering"))
             physical_device_info->conditional_rendering_features.conditionalRendering = VK_FALSE;
+        if (strstr(withheld, "framebufferNoAttachmentsSampleCounts"))
+            physical_device_info->properties2.properties.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     }
 
     /* Don't need or require this. Dynamic patch control points is nice, but not required. */

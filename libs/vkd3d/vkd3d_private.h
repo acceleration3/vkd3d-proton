@@ -2102,7 +2102,7 @@ struct d3d12_root_signature
     uint64_t root_descriptor_raw_va_mask;
     uint64_t root_descriptor_push_mask;
 
-    uint32_t line_coverage_offset;
+    uint32_t viewport_size_offset;
 
     D3D12_ROOT_SIGNATURE_FLAGS d3d12_flags;
 
@@ -2441,9 +2441,10 @@ struct d3d12_graphics_pipeline_state
     VkPipelineRasterizationLineStateCreateInfoEXT rs_line_info;
     VkDepthBiasRepresentationInfoEXT rs_depth_bias_info;
 
-    bool line_coverage;
-    uint32_t line_coverage_offset;
+    bool pushes_viewport_size;
+    uint32_t viewport_size_offset;
     uint32_t computed_coverage;
+    bool dilates_coverage;
 
     struct vkd3d_shader_code indirect_code[VKD3D_INDIRECT_STATE_MODE_COUNT][VKD3D_MAX_SHADER_STAGES];
     int indirect_code_status[VKD3D_INDIRECT_STATE_MODE_COUNT];
@@ -2964,7 +2965,7 @@ enum vkd3d_pipeline_dirty_flag
     VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS = 0x00000002u,
     VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS      = 0x00000004u,
     VKD3D_PIPELINE_DIRTY_INLINE_REDZONE           = 0x00000008u,
-    VKD3D_PIPELINE_DIRTY_LINE_COVERAGE            = 0x00000010u,
+    VKD3D_PIPELINE_DIRTY_VIEWPORT_SIZE            = 0x00000010u,
 };
 
 struct vkd3d_root_descriptor_info
@@ -6575,6 +6576,8 @@ static inline bool d3d12_device_use_ssbo_root_descriptors(struct d3d12_device *d
 bool d3d12_device_supports_variable_shading_rate_tier_1(struct d3d12_device *device);
 bool d3d12_device_supports_variable_shading_rate_tier_2(struct d3d12_device *device);
 bool d3d12_device_emulates_line_coverage(struct d3d12_device *device);
+bool d3d12_device_dilates_coverage(struct d3d12_device *device);
+bool d3d12_device_pushes_viewport_size(struct d3d12_device *device);
 bool d3d12_device_supports_ray_tracing_tier_1_0(const struct d3d12_device *device);
 UINT d3d12_determine_shading_rate_image_tile_size(struct d3d12_device *device);
 bool d3d12_device_supports_required_subgroup_size_for_stage(
