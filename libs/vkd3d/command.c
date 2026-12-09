@@ -18718,7 +18718,9 @@ static void d3d12_command_list_generate_indirect_commands(
 
     if (list->predication.va)
     {
-        bool fallback_predication = false;
+        /* Without conditional rendering nothing else skips the generated commands: the predicate becomes their
+         * count. */
+        bool fallback_predication = list->predication.fallback_enabled;
 
         if (!list->cmd.suspend_resume.block_resume && list->device->workarounds.tiler_suspend_resume)
         {
