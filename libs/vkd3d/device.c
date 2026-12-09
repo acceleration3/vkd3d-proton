@@ -1068,6 +1068,8 @@ static uint64_t d3d12_device_hash_spirv_rewrites(struct d3d12_device *device, ui
     key = hash_fnv1_iterate_u32(key, device->device_info.descriptor_heap_properties.maxPushDataSize);
     key = hash_fnv1_iterate_u32(key, limits->maxFragmentInputComponents);
     key = hash_fnv1_iterate_u32(key, limits->maxGeometryOutputComponents);
+    key = hash_fnv1_iterate_u32(key, limits->maxVertexOutputComponents);
+    key = hash_fnv1_iterate_u32(key, limits->maxTessellationEvaluationOutputComponents);
     return hash_fnv1_iterate_u32(key, limits->maxGeometryTotalOutputComponents);
 }
 

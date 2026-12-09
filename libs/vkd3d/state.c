@@ -411,21 +411,27 @@ static HRESULT d3d12_root_signature_create_graphics_layout(struct d3d12_root_sig
     offset = ranges[0].stageFlags ? align(ranges[0].offset + ranges[0].size, sizeof(float[4])) : 0;
     if (d3d12_device_pushes_viewport(device) && offset + sizeof(float[4]) <= limits->maxPushConstantsSize)
     {
-        /* No two push constant ranges may name the same stage: where the root signature's range reaches the
-         * geometry stage, it grows over the viewport, which is then pushed to every stage the range names. */
-        if (ranges[0].stageFlags & VK_SHADER_STAGE_GEOMETRY_BIT)
+        /* The geometry stage reads the viewport, and so does the pixel shader where it places its primitive itself.
+         * No two push constant ranges may name the same stage: where the root signature's range reaches either, it
+         * grows over the viewport, and a range of the viewport's own names the other; the viewport is pushed to
+         * every stage either range names. */
+        const VkShaderStageFlags readers = VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        root_signature->viewport_stages = 0;
+        if (ranges[0].stageFlags & readers)
         {
             ranges[0].size = offset + sizeof(float[4]) - ranges[0].offset;
+            root_signature->viewport_stages = ranges[0].stageFlags;
         }
-        else
+        if (readers & ~ranges[0].stageFlags)
         {
-            ranges[count].stageFlags = VK_SHADER_STAGE_GEOMETRY_BIT;
+            ranges[count].stageFlags = readers & ~ranges[0].stageFlags;
             ranges[count].offset = offset;
             ranges[count].size = sizeof(float[4]);
+            root_signature->viewport_stages |= ranges[count].stageFlags;
             count++;
         }
         root_signature->viewport_offset = offset;
-        root_signature->viewport_stages = ranges[count - 1].stageFlags;
     }
 
     return vkd3d_create_pipeline_layout(device, layout->num_set_layouts, root_signature->set_layouts,
@@ -5163,9 +5169,7 @@ static bool d3d12_pipeline_state_computes_coverage(const struct d3d12_pipeline_s
     const struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
 
     return av_fc_pattern(samples) && (graphics->stage_flags & VK_SHADER_STAGE_FRAGMENT_BIT) &&
-            !(graphics->stage_flags & VK_SHADER_STAGE_MESH_BIT_EXT) &&
-            (state->device->device_info.barycentric_features_khr.fragmentShaderBarycentric ||
-             d3d12_pipeline_state_adds_coverage_geometry(state));
+            !(graphics->stage_flags & VK_SHADER_STAGE_MESH_BIT_EXT);
 }
 
 static VkSampleCountFlagBits d3d12_graphics_pipeline_state_coverage_samples(
@@ -5173,7 +5177,8 @@ static VkSampleCountFlagBits d3d12_graphics_pipeline_state_coverage_samples(
 {
     VkSampleCountFlags supported = device->device_info.properties2.properties.limits.framebufferNoAttachmentsSampleCounts;
 
-    if (device->vk_info.EXT_conservative_rasterization || graphics->dilates_coverage || !supported)
+    if (!supported || (!graphics->maps_device_samples &&
+            (device->vk_info.EXT_conservative_rasterization || graphics->dilates_coverage)))
         return VK_SAMPLE_COUNT_1_BIT;
     return (VkSampleCountFlagBits)(1u << vkd3d_log2i(supported));
 }
@@ -5295,17 +5300,104 @@ static VkPrimitiveTopology d3d12_graphics_pipeline_state_rasterized_topology(
     }
 }
 
-/* The pixel shader computes the coverage of the forced sample count's standard pattern from its triangle. A
- * geometry stage hands it the triangle in Direct3D's fixed point, whose edge functions and top-left rule decide
- * every sample as a Direct3D rasterizer does, and the clip distances it clips each sample with; it also grows each
- * triangle by half a pixel where the device cannot rasterize conservatively. Only where no geometry stage can be
- * added (the pipeline has its own, or tessellation emits lines or points) does the pixel shader fall back to the
- * fragment shader barycentrics of a conservatively rasterized triangle. */
+/* Where no geometry stage can be added, the last vertex stage hands the pixel shader each vertex's clip position at
+ * the first location neither stage uses, which the pixel shader reads per vertex to place its triangle, or the
+ * square of its point, in Direct3D's fixed point itself from the viewport, pushed to it too. Also how many clip
+ * distances that stage writes, which the rasterizer then clips with rather than each sample. */
+static int d3d12_pipeline_state_hand_vertices(struct d3d12_pipeline_state *state, unsigned int fragment,
+        struct av_fc_vertices *vertices, uint32_t *clip_planes)
+{
+    const VkPhysicalDeviceLimits *limits = &state->device->device_info.properties2.properties.limits;
+    struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
+    uint32_t model, found = 0, location, components, outputs, emitted, *words = NULL;
+    struct av_lc_varying varyings[32];
+    struct av_fc_pixel_inputs inputs;
+    unsigned int last;
+    size_t count;
+    int status;
+
+    *clip_planes = 0;
+    switch (d3d12_graphics_pipeline_state_rasterized_topology(graphics))
+    {
+        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+            vertices->primitive = AV_FC_PRIMITIVE_POINT;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+            vertices->primitive = AV_FC_PRIMITIVE_TRIANGLE;
+            break;
+        default:
+            return AV_FC_UNSUPPORTED;
+    }
+    if (!state->device->device_info.features2.features.shaderInt64 ||
+            state->root_signature->viewport_offset == UINT32_MAX)
+        return AV_FC_UNSUPPORTED;
+
+    if ((last = d3d12_graphics_pipeline_state_stage_index(graphics, VK_SHADER_STAGE_GEOMETRY_BIT)) != UINT32_MAX)
+    {
+        model = AV_FC_MODEL_GEOMETRY;
+        outputs = limits->maxGeometryOutputComponents;
+    }
+    else if ((last = d3d12_graphics_pipeline_state_stage_index(graphics,
+            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) != UINT32_MAX)
+    {
+        model = AV_FC_MODEL_TESSELLATION_EVALUATION;
+        outputs = limits->maxTessellationEvaluationOutputComponents;
+    }
+    else if ((last = d3d12_graphics_pipeline_state_stage_index(graphics, VK_SHADER_STAGE_VERTEX_BIT)) != UINT32_MAX)
+    {
+        model = AV_FC_MODEL_VERTEX;
+        outputs = limits->maxVertexOutputComponents;
+    }
+    else
+    {
+        return AV_FC_UNSUPPORTED;
+    }
+
+    if ((status = av_fc_from_lc(av_lc_reflect(graphics->code[last].code, graphics->code[last].size / sizeof(uint32_t),
+            AV_LC_SC_OUTPUT, varyings, ARRAY_SIZE(varyings), &found))))
+        return status;
+    if ((status = av_fc_reflect_pixel_inputs(graphics->code[fragment].code,
+            graphics->code[fragment].size / sizeof(uint32_t), &inputs)))
+        return status;
+    *clip_planes = av_fc_planes(varyings, found, AV_LC_KIND_CLIP);
+    location = max(av_lc_next_location(varyings, found), inputs.next_location);
+    components = av_lc_output_components(varyings, found) + 4u;
+    if (location >= limits->maxFragmentInputComponents / 4u || location >= outputs / 4u || components > outputs)
+        return AV_FC_UNSUPPORTED;
+
+    if ((status = av_fc_hand_positions(graphics->code[last].code, graphics->code[last].size / sizeof(uint32_t), model,
+            location, &words, &count, &emitted)))
+        return status;
+    if (emitted * components > limits->maxGeometryTotalOutputComponents)
+    {
+        free(words);
+        return AV_FC_UNSUPPORTED;
+    }
+
+    vkd3d_shader_free_shader_code(&graphics->code[last]);
+    graphics->code[last].code = words;
+    graphics->code[last].size = count * sizeof(uint32_t);
+    vertices->location = location;
+    vertices->push_offset = state->root_signature->viewport_offset;
+    graphics->pushes_viewport = true;
+    graphics->viewport_offset = state->root_signature->viewport_offset;
+    return AV_FC_OK;
+}
+
+/* The pixel shader computes the coverage of the forced sample count's standard pattern from its primitive in
+ * Direct3D's fixed point, whose edge functions and top-left rule decide every sample as a Direct3D rasterizer does.
+ * A geometry stage, added wherever one can be, places the triangle and hands it the clip distances it clips each
+ * sample with; it also grows each triangle by half a pixel where the device cannot rasterize conservatively. Where
+ * none can be (the pipeline has its own, or tessellation emits points), the pixel shader places a conservatively
+ * rasterized triangle or point itself from the clip positions it reads per vertex. Only lines, and a device without
+ * a 64-bit integer or the viewport in push data, fall back to the fragment shader barycentrics. */
 static HRESULT d3d12_pipeline_state_compute_coverage(struct d3d12_pipeline_state *state)
 {
     struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
     struct d3d12_device *device = state->device;
     struct av_fc_layout layout, *source = NULL;
+    struct av_fc_vertices vertices, *placed = NULL;
+    uint32_t device_samples = 0;
     unsigned int fragment, producer;
     struct av_lc_varying varyings[32];
     uint32_t *words = NULL, found = 0, clip_planes = 0;
@@ -5343,22 +5435,36 @@ static HRESULT d3d12_pipeline_state_compute_coverage(struct d3d12_pipeline_state
         graphics->dilates_coverage = false;
         if (!device->device_info.barycentric_features_khr.fragmentShaderBarycentric)
         {
-            WARN("ForcedSampleCount %u is not supported by the device, no geometry stage can hand the pixel shader "
-                    "its barycentrics (%d).\n", graphics->computed_coverage, status);
-            return E_INVALIDARG;
+            FIXME_ONCE("ForcedSampleCount %u: no geometry stage can be added and the device has no per-vertex inputs "
+                    "(%d), each sample of the pattern takes the coverage of the nearest of the device's own.\n",
+                    graphics->computed_coverage, status);
+            graphics->maps_device_samples = true;
+            if (graphics->overestimates_coverage)
+            {
+                graphics->rs_conservative_info.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+                graphics->rs_conservative_info.extraPrimitiveOverestimationSize = 0.0f;
+            }
         }
-        if (!d3d12_device_rasterizes_coverage(device))
-            FIXME("ForcedSampleCount %u: no geometry stage hands the pixel shader its barycentrics (%d), rasterizing "
-                    "at the highest count the device has without attachments.\n", graphics->computed_coverage, status);
+        else if ((status = d3d12_pipeline_state_hand_vertices(state, fragment, &vertices, &clip_planes)) == AV_FC_OK)
+            placed = &vertices;
         else
-            FIXME("ForcedSampleCount %u: no geometry stage hands the pixel shader its triangle in fixed point (%d), "
-                    "samples on an edge are not decided by the top-left rule%s.\n", graphics->computed_coverage, status,
-                    clip_planes ? " and samples are not clipped" : "");
+            FIXME_ONCE("ForcedSampleCount %u: the pixel shader cannot place its primitive in fixed point (%d), samples "
+                    "on an edge are decided by its barycentrics rather than by the top-left rule.\n",
+                    graphics->computed_coverage, status);
+        if (clip_planes)
+            FIXME_ONCE("ForcedSampleCount %u: without a geometry stage the rasterizer clips the primitive at its clip "
+                    "distances, not each sample.\n", graphics->computed_coverage);
+        if (!graphics->maps_device_samples && !d3d12_device_rasterizes_coverage(device))
+            FIXME_ONCE("ForcedSampleCount %u: without a geometry stage or conservative rasterization, the pixel shader "
+                    "runs only where the primitive covers a sample of the device's own highest count.\n",
+                    graphics->computed_coverage);
     }
     graphics->ms_desc.rasterizationSamples = d3d12_graphics_pipeline_state_coverage_samples(graphics, device);
+    if (graphics->maps_device_samples)
+        device_samples = graphics->ms_desc.rasterizationSamples;
 
     status = av_fc_compute_coverage(graphics->code[fragment].code, graphics->code[fragment].size / sizeof(uint32_t),
-            graphics->computed_coverage, source, &words, &count);
+            graphics->computed_coverage, source, placed, device_samples, &words, &count);
     if (status != AV_FC_OK)
     {
         WARN("ForcedSampleCount %u is not supported by the device, the pixel shader cannot compute it (%d).\n",
@@ -6644,6 +6750,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
 
         overestimated.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
         rs_conservative_info_from_d3d12(&graphics->rs_conservative_info, &graphics->rs_desc, &overestimated);
+        graphics->overestimates_coverage = true;
     }
     if (vk_info->EXT_depth_clip_enable)
         rs_depth_clip_info_from_d3d12(&graphics->rs_depth_clip_info, &graphics->rs_desc, &desc->rasterizer_state);
