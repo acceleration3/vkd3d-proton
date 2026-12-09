@@ -3,6 +3,7 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_GOOGLE_include_directive : require
+#include "cs_indirect_groups.h"
 #include "cs_va_translation.h"
 
 layout(local_size_x = 64) in;
@@ -51,6 +52,7 @@ const uint OP_VERTEX_VIEW = 4u;
 const uint OP_INDEX_VIEW = 5u;
 const uint OP_DRAW_PULLED = 6u;
 const uint OP_UAV_ADDRESS = 7u;
+const uint OP_DISPATCH = 8u;
 const uint NO_DESTINATION = 0xffffffffu;
 
 // An application address that maps nowhere binds the device's null range, never address 0 or memory the
@@ -136,6 +138,14 @@ void main()
 				draws_va.values[draw_base + i] = i < words ? args_va.values[src_base + src + i] : 0u;
 			if (dst != NO_DESTINATION)
 				blocks_va.values[dst_base + dst + 2u] = args_va.values[src_base + src + words - 1u];
+		}
+		else if (type == OP_DISPATCH)
+		{
+			uvec3 groups = indirect_groups(uvec3(args_va.values[src_base + src],
+					args_va.values[src_base + src + 1u], args_va.values[src_base + src + 2u]), false);
+			draws_va.values[draw_base + 0u] = groups.x;
+			draws_va.values[draw_base + 1u] = groups.y;
+			draws_va.values[draw_base + 2u] = groups.z;
 		}
 		else if (type == OP_DRAW_PULLED)
 		{

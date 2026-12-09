@@ -6892,6 +6892,12 @@ static HRESULT d3d12_command_list_build_init_commands(struct d3d12_command_list 
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
             }
 
+            if (iteration->indirect_meta.need_compute_to_compute_barrier)
+            {
+                barrier.dstAccessMask |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                barrier.dstStageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            }
+
             memset(&dep_info, 0, sizeof(dep_info));
             dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
             dep_info.memoryBarrierCount = 1;
@@ -19289,16 +19295,60 @@ static void d3d12_command_list_fill_indirect_state_template(struct d3d12_command
             list->index_buffer.dxgi_format == DXGI_FORMAT_R16_UINT ? 2 : 4;
 }
 
+/* Each of max_command_count dispatches with the counts the state pass wrote to draws, its root parameters read from
+ * its block in blocks through the address pushed before it. */
+static void d3d12_command_list_dispatch_indirect_emulated(struct d3d12_command_list *list,
+        const struct d3d12_bind_point_layout *layout, uint32_t max_command_count,
+        const struct vkd3d_scratch_allocation *draws, const struct vkd3d_scratch_allocation *blocks,
+        uint32_t block_stride)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    uint32_t dynamic_state_flags, i;
+    VkDeviceAddress address;
+    VkPipeline vk_pipeline;
+
+    /* If we're breaking suspend resume here, need to latch conditional rendering state now. */
+    d3d12_command_list_update_conditional_rendering_state(list, false);
+    if (!d3d12_command_list_update_compute_state(list))
+    {
+        WARN("Failed to update compute state, ignoring dispatch.\n");
+        return;
+    }
+
+    if (!(vk_pipeline = d3d12_pipeline_state_get_indirect_state_pipeline(list->state, VKD3D_INDIRECT_STATE_ROOT,
+            NULL, NULL, &dynamic_state_flags)))
+        return;
+
+    VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, vk_pipeline));
+    list->command_buffer_pipeline = vk_pipeline;
+    list->current_pipeline = VK_NULL_HANDLE;
+
+    for (i = 0; i < max_command_count; i++)
+    {
+        address = blocks->va + (VkDeviceAddress)block_stride * i;
+        VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer, layout->vk_pipeline_layout,
+                layout->vk_push_stages, 0, sizeof(address), &address));
+        VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, draws->buffer,
+                draws->offset + (VkDeviceSize)sizeof(VkDispatchIndirectCommand) * i));
+    }
+
+    d3d12_command_list_invalidate_push_constants(&list->compute_bindings);
+    VKD3D_BREADCRUMB_COMMAND(EXECUTE_INDIRECT);
+    d3d12_command_list_check_compute_barrier(list);
+}
+
 static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_list *list,
         struct d3d12_command_signature *signature, uint32_t max_command_count,
         struct d3d12_resource *arg_buffer, uint64_t arg_buffer_offset,
         struct d3d12_resource *count_buffer, uint64_t count_buffer_offset)
 {
+    const bool compute = signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE;
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-    struct vkd3d_pipeline_bindings *bindings = &list->graphics_bindings;
+    struct vkd3d_pipeline_bindings *bindings = compute ? &list->compute_bindings : &list->graphics_bindings;
     const struct d3d12_root_signature *root_signature = bindings->root_signature;
-    const uint32_t draw_stride = 5 * sizeof(uint32_t);
+    const uint32_t draw_stride = compute ? sizeof(VkDispatchIndirectCommand) : 5 * sizeof(uint32_t);
     uint32_t block_stride, vertex_table_word, dynamic_state_flags, i, op;
+    const struct d3d12_bind_point_layout *layout;
     struct vkd3d_execute_indirect_state_args args;
     struct vkd3d_execute_indirect_info pipeline_info;
     struct vkd3d_scratch_allocation setup, draws, blocks;
@@ -19312,12 +19362,13 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
     uint32_t *words;
 
     pulled_indices = signature->emulated.mode == VKD3D_INDIRECT_STATE_PULL_INDICES;
+    layout = root_signature ? d3d12_root_signature_get_layout(root_signature, signature->pipeline_type) : NULL;
 
-    if (list->predication.fallback_enabled || !root_signature || !list->state ||
-            list->state->pipeline_type != VKD3D_PIPELINE_TYPE_GRAPHICS ||
-            !root_signature->graphics.vk_push_stages ||
-            root_signature->graphics.push_constant_range.size < sizeof(VkDeviceAddress) ||
-            (signature->emulated.root_bytes && root_signature->graphics.push_constant_range.size != signature->emulated.root_bytes) ||
+    if (list->predication.fallback_enabled || !layout || !list->state ||
+            list->state->pipeline_type != signature->pipeline_type ||
+            !layout->vk_push_stages ||
+            layout->push_constant_range.size < sizeof(VkDeviceAddress) ||
+            (signature->emulated.root_bytes && layout->push_constant_range.size != signature->emulated.root_bytes) ||
             (pulled_indices && list->state->graphics.index_buffer_strip_cut_value &&
              list->dynamic_state.vk_primitive_topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
              list->dynamic_state.vk_primitive_topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST &&
@@ -19333,7 +19384,7 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
     if (FAILED(vkd3d_meta_get_execute_indirect_state_pipeline(&list->device->meta_ops, &pipeline_info)))
         return;
 
-    vertex_table_word = align(root_signature->graphics.push_constant_range.size, 16) / sizeof(uint32_t);
+    vertex_table_word = align(layout->push_constant_range.size, 16) / sizeof(uint32_t);
     block_stride = vertex_table_word * sizeof(uint32_t);
     if (signature->emulated.mode != VKD3D_INDIRECT_STATE_ROOT)
         block_stride += VKD3D_INDIRECT_STATE_PULL_BYTES;
@@ -19351,7 +19402,7 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
     memset(words, 0, block_stride);
     memset(&template_data, 0, sizeof(template_data));
     d3d12_command_list_fetch_root_parameter_data(list, bindings, &template_data);
-    memcpy(words, template_data.root_constants, root_signature->graphics.push_constant_range.size);
+    memcpy(words, template_data.root_constants, layout->push_constant_range.size);
     d3d12_command_list_fill_indirect_state_template(list, signature, words, vertex_table_word);
 
     words += block_stride / sizeof(uint32_t);
@@ -19382,7 +19433,10 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
     else
     {
         list->cmd.indirect_meta->need_compute_to_indirect_barrier = true;
-        list->cmd.indirect_meta->need_compute_to_graphics_barrier = true;
+        if (compute)
+            list->cmd.indirect_meta->need_compute_to_compute_barrier = true;
+        else
+            list->cmd.indirect_meta->need_compute_to_graphics_barrier = true;
     }
 
     memset(&args, 0, sizeof(args));
@@ -19409,8 +19463,8 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
         vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
         vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         vk_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-        vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
-                VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | (compute ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT :
+                VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
         vk_barrier.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
 
         memset(&dep_info, 0, sizeof(dep_info));
@@ -19418,6 +19472,12 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
         dep_info.memoryBarrierCount = 1;
         dep_info.pMemoryBarriers = &vk_barrier;
         VK_CALL(vkCmdPipelineBarrier2(vk_patch_cmd_buffer, &dep_info));
+    }
+
+    if (compute)
+    {
+        d3d12_command_list_dispatch_indirect_emulated(list, layout, max_command_count, &draws, &blocks, block_stride);
+        return;
     }
 
     if (signature->emulated.indexed && !pulled_indices && !d3d12_command_list_update_index_buffer(list))
@@ -19452,8 +19512,8 @@ static void d3d12_command_list_execute_indirect_emulated(struct d3d12_command_li
     for (i = 0; i < max_command_count; i++)
     {
         address = blocks.va + (VkDeviceAddress)block_stride * i;
-        VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer, root_signature->graphics.vk_pipeline_layout,
-                root_signature->graphics.vk_push_stages, 0, sizeof(address), &address));
+        VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer, layout->vk_pipeline_layout,
+                layout->vk_push_stages, 0, sizeof(address), &address));
 
         if (signature->emulated.indexed && !pulled_indices)
             VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, draws.buffer,
@@ -28420,18 +28480,22 @@ static bool d3d12_command_signature_init_emulated_state(struct d3d12_command_sig
 {
     const struct vkd3d_shader_root_parameter *root_parameter;
     const struct vkd3d_shader_root_constant *root_constant;
+    const struct d3d12_bind_point_layout *layout = NULL;
     bool vertex_views = false, index_view = false;
     uint32_t src_word = 0, op, i;
     uint32_t *ops;
 
-    if (signature->pipeline_type != VKD3D_PIPELINE_TYPE_GRAPHICS)
+    if (signature->pipeline_type != VKD3D_PIPELINE_TYPE_GRAPHICS &&
+            signature->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE)
         return false;
 
-    if (root_signature && ((root_signature->graphics.flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK) ||
-            root_signature->graphics.push_constant_range.size < sizeof(VkDeviceAddress)))
+    if (root_signature)
+        layout = d3d12_root_signature_get_layout(root_signature, signature->pipeline_type);
+    if (layout && ((layout->flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK) ||
+            layout->push_constant_range.size < sizeof(VkDeviceAddress)))
         return false;
 
-    signature->emulated.root_bytes = root_signature ? root_signature->graphics.push_constant_range.size : 0;
+    signature->emulated.root_bytes = layout ? layout->push_constant_range.size : 0;
     signature->emulated.op_count = 0;
     ops = signature->emulated.ops;
 
@@ -28498,6 +28562,15 @@ static bool d3d12_command_signature_init_emulated_state(struct d3d12_command_sig
                 ops[op + 2] = signature->emulated.mode == VKD3D_INDIRECT_STATE_ROOT ? UINT32_MAX :
                         VKD3D_INDIRECT_STATE_DRAW_WORD;
                 ops[op + 3] = signature->emulated.indexed ? 5 : 4;
+                break;
+
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+                signature->emulated.indexed = false;
+                signature->emulated.mode = VKD3D_INDIRECT_STATE_ROOT;
+                ops[op + 0] = 8;
+                ops[op + 1] = src_word;
+                ops[op + 2] = UINT32_MAX;
+                ops[op + 3] = 3;
                 break;
 
             default:

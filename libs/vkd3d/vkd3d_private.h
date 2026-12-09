@@ -2487,9 +2487,11 @@ struct d3d12_compute_pipeline_state
     VkShaderModuleIdentifierEXT identifier;
     VkPipelineShaderStageModuleIdentifierCreateInfoEXT identifier_create_info;
 
-    /* Pipelines that read the root CBVs ExecuteIndirect sets per sequence indirectly, keyed by
-     * vkd3d_pipeline_key.indirect_root_cbv_mask, and the DXBC they are compiled from when the PSO keeps no SPIR-V. */
-    struct list indirect_root_cbv_pipelines;
+    /* The variants ExecuteIndirect runs, keyed by vkd3d_pipeline_key: those reading the root CBVs it sets per
+     * sequence indirectly (indirect_root_cbv_mask) and the one taking each command's root parameters from memory
+     * without device generated commands (indirect_state), and the DXBC they are compiled from when the PSO keeps no
+     * SPIR-V. */
+    struct list indirect_pipelines;
     D3D12_SHADER_BYTECODE bytecode;
 };
 
@@ -3381,6 +3383,7 @@ struct d3d12_command_list_iteration_indirect_meta
     bool need_compute_to_indirect_barrier;
     bool need_compute_to_cbv_barrier;
     bool need_compute_to_graphics_barrier;
+    bool need_compute_to_compute_barrier;
     bool need_preprocess_barrier;
 };
 
