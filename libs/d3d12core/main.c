@@ -1423,6 +1423,12 @@ UINT WINAPI DLLEXPORT vkd3d_proton_get_indirect_root_cbv_masks(ID3D12PipelineSta
     return vkd3d_get_indirect_root_cbv_masks(state, masks, capacity);
 }
 
+UINT WINAPI DLLEXPORT vkd3d_proton_get_pipeline_bytecode(ID3D12PipelineState *state, const void **bytecode,
+        UINT capacity)
+{
+    return vkd3d_get_pipeline_bytecode(state, bytecode, capacity);
+}
+
 HRESULT WINAPI DLLEXPORT vkd3d_proton_create_exported_heap(ID3D12Device *device, const D3D12_HEAP_DESC *desc,
         int *fd, REFIID iid, void **heap)
 {

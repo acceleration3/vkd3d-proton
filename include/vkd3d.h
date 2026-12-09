@@ -189,6 +189,10 @@ BOOL vkd3d_uses_descriptor_heap(ID3D12Device *device);
  * ExecuteIndirect sequences keep, and how many such pipelines it built. */
 UINT vkd3d_get_indirect_root_cbv_masks(ID3D12PipelineState *state, UINT64 *masks, UINT capacity);
 
+/* For tests: the shader bytecode a graphics pipeline state holds, one pointer
+ * for each stage holding any, and how many stages hold any. */
+UINT vkd3d_get_pipeline_bytecode(ID3D12PipelineState *state, const void **bytecode, UINT capacity);
+
 HRESULT vkd3d_serialize_root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc,
         D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob **blob, ID3DBlob **error_blob);
 HRESULT vkd3d_create_root_signature_deserializer(const void *data, SIZE_T data_size,

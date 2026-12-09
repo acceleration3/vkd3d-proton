@@ -6612,6 +6612,7 @@ static HRESULT d3d12_pipeline_state_init_static_pipeline(struct d3d12_pipeline_s
 static HRESULT d3d12_pipeline_state_finish_graphics(struct d3d12_pipeline_state *state)
 {
     struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
+    bool compiles_later;
     unsigned int i;
     void *new_code;
     HRESULT hr;
@@ -6639,25 +6640,32 @@ static HRESULT d3d12_pipeline_state_finish_graphics(struct d3d12_pipeline_state 
     if (graphics->multiview.dynamic_mask)
         state->pso_is_fully_dynamic = false;
 
-    if (!state->pso_is_fully_dynamic || d3d12_pipeline_state_builds_indirect_variants(state, state->device))
+    /* The application may free its bytecode once CreatePipelineState returns, so the state keeps a copy of the
+     * bytecode of each stage it may have to compile later and forgets the rest. A state that is not fully dynamic or
+     * that builds ExecuteIndirect variants compiles every stage left without SPIR-V: a module made here does not
+     * stand in for that SPIR-V, since a state building such variants destroys its modules once created, and the late
+     * compile after a module identifier the driver missed made that module and freed its SPIR-V where device
+     * generated commands run. */
+    compiles_later = !state->pso_is_fully_dynamic ||
+            d3d12_pipeline_state_builds_indirect_variants(state, state->device);
+    for (i = 0; i < graphics->stage_count; i++)
     {
-        /* If we got here successfully without SPIR-V code,
-         * it means we'll need to defer compilation from DXBC -> SPIR-V.
-         * Dupe the DXBC code. */
-        for (i = 0; i < graphics->stage_count; i++)
-        {
-            if (graphics->code[i].size || graphics->stages[i].module != VK_NULL_HANDLE ||
-                    !graphics->cached_desc.bytecode[i].BytecodeLength)
-                continue;
+        if (!graphics->cached_desc.bytecode[i].BytecodeLength)
+            continue;
 
-            new_code = vkd3d_malloc(graphics->cached_desc.bytecode[i].BytecodeLength);
-            if (!new_code)
-                return E_OUTOFMEMORY;
-            memcpy(new_code, graphics->cached_desc.bytecode[i].pShaderBytecode,
-                    graphics->cached_desc.bytecode[i].BytecodeLength);
-            graphics->cached_desc.bytecode[i].pShaderBytecode = new_code;
-            graphics->cached_desc.bytecode_duped_mask |= 1u << i;
+        if (!compiles_later || graphics->code[i].size)
+        {
+            memset(&graphics->cached_desc.bytecode[i], 0, sizeof(graphics->cached_desc.bytecode[i]));
+            continue;
         }
+
+        new_code = vkd3d_malloc(graphics->cached_desc.bytecode[i].BytecodeLength);
+        if (!new_code)
+            return E_OUTOFMEMORY;
+        memcpy(new_code, graphics->cached_desc.bytecode[i].pShaderBytecode,
+                graphics->cached_desc.bytecode[i].BytecodeLength);
+        graphics->cached_desc.bytecode[i].pShaderBytecode = new_code;
+        graphics->cached_desc.bytecode_duped_mask |= 1u << i;
     }
 
     list_init(&graphics->compiled_fallback_pipelines);
@@ -8084,6 +8092,34 @@ UINT vkd3d_get_indirect_root_cbv_masks(ID3D12PipelineState *iface, UINT64 *masks
             continue;
         if (count < capacity)
             masks[count] = current->key.indirect_root_cbv_mask;
+        count++;
+    }
+    rwlock_unlock_read(&state->lock);
+
+    return count;
+}
+
+UINT vkd3d_get_pipeline_bytecode(ID3D12PipelineState *iface, const void **bytecode, UINT capacity)
+{
+    struct d3d12_graphics_pipeline_state *graphics;
+    struct d3d12_pipeline_state *state;
+    unsigned int i;
+    UINT count = 0;
+
+    if (!iface)
+        return 0;
+    state = impl_from_ID3D12PipelineState(iface);
+    if (!d3d12_pipeline_state_is_graphics(state))
+        return 0;
+    graphics = &state->graphics;
+
+    rwlock_lock_read(&state->lock);
+    for (i = 0; i < graphics->stage_count; i++)
+    {
+        if (!graphics->cached_desc.bytecode[i].BytecodeLength)
+            continue;
+        if (count < capacity)
+            bytecode[count] = graphics->cached_desc.bytecode[i].pShaderBytecode;
         count++;
     }
     rwlock_unlock_read(&state->lock);
