@@ -28648,6 +28648,15 @@ HRESULT d3d12_command_signature_create(struct d3d12_device *device, struct d3d12
         return E_INVALIDARG;
     }
 
+    /* D3D12 refuses a stride that is not a multiple of 4 bytes (the indirect drawing spec's creation rules). Every
+     * argument is a whole number of words, so a stride that is a multiple of 4 is also the stride device generated
+     * commands read the arguments at; another would be rounded up for them and each command read from the wrong place. */
+    if (desc->ByteStride % sizeof(uint32_t))
+    {
+        ERR("Command signature stride %u is not a multiple of 4 bytes.\n", desc->ByteStride);
+        return E_INVALIDARG;
+    }
+
     if (requires_root_signature && !root_signature)
     {
         ERR("Command signature requires root signature, but is not provided.\n");
