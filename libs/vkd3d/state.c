@@ -1734,6 +1734,26 @@ static void d3d12_root_signature_update_bind_point_layout(struct d3d12_bind_poin
         layout->push_constant_range = *push_range;
 }
 
+/* Antialiased line emulation reads the viewport size from push data after everything else the root
+ * signature pushes, as it reads it from a push constant range of its own on the legacy path. */
+static void d3d12_root_signature_init_heap_line_coverage(struct d3d12_root_signature *root_signature)
+{
+    struct d3d12_device *device = root_signature->device;
+    uint32_t offset;
+
+    root_signature->line_coverage_offset = UINT32_MAX;
+    if (!d3d12_device_emulates_line_coverage(device))
+        return;
+
+    offset = root_signature->descriptor_table_offset + root_signature->descriptor_table_count * sizeof(uint32_t);
+    if (root_signature->heap.redzone_style == VKD3D_ROOT_SIGNATURE_HEAP_REDZONE_STYLE_INLINE)
+        offset = max(offset, root_signature->heap.redzone_inline_heap_offset + sizeof(VkDeviceAddress) + sizeof(uint32_t));
+    offset = align(offset, 2 * sizeof(float));
+
+    if (offset + 2 * sizeof(float) <= device->device_info.descriptor_heap_properties.maxPushDataSize)
+        root_signature->line_coverage_offset = offset;
+}
+
 static HRESULT d3d12_root_signature_init_global_mappings(struct d3d12_root_signature *root_signature,
         const struct d3d12_root_signature_info *info)
 {
@@ -1995,8 +2015,9 @@ static HRESULT d3d12_root_signature_init_global(struct d3d12_root_signature *roo
         if (FAILED(hr = d3d12_root_signature_init_global_mappings(root_signature, &info)))
             return hr;
 
+        d3d12_root_signature_init_heap_line_coverage(root_signature);
+
         /* Only relevant to be able to share some code between heap and legacy. */
-        root_signature->line_coverage_offset = UINT32_MAX;
         root_signature->graphics.vk_push_stages = VK_SHADER_STAGE_ALL;
         root_signature->mesh.vk_push_stages = VK_SHADER_STAGE_ALL;
         root_signature->compute.vk_push_stages = VK_SHADER_STAGE_ALL;
@@ -8440,12 +8461,6 @@ static HRESULT vkd3d_bindless_state_init_heap(struct vkd3d_bindless_state *bindl
     if (!device->device_info.device_generated_commands_features.deviceGeneratedCommands)
     {
         INFO("No device generated commands: ExecuteIndirect is emulated over push constants, which the heap path does not have.\n");
-        return E_NOTIMPL;
-    }
-
-    if (d3d12_device_emulates_line_coverage(device))
-    {
-        INFO("No smooth lines: antialiased lines are emulated over push constants, which the heap path does not have.\n");
         return E_NOTIMPL;
     }
 

@@ -6330,6 +6330,11 @@ static void d3d12_command_list_invalidate_push_constants(struct vkd3d_pipeline_b
     }
 
     bindings->root_constant_dirty_mask = bindings->root_signature->root_constant_mask;
+
+    /* The viewport size antialiased line emulation reads sits beside the root data, so whatever overwrote
+     * the root data may have overwritten it too. */
+    if (bindings->root_signature->line_coverage_offset != UINT32_MAX)
+        bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_LINE_COVERAGE;
 }
 
 void d3d12_command_list_invalidate_root_parameters(struct d3d12_command_list *list,
@@ -7814,7 +7819,7 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
         list->command_buffer_pipeline = vk_pipeline;
 
         if (d3d12_command_list_has_line_coverage(list))
-            list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_VIEWPORT;
+            list->graphics_bindings.dirty_flags |= VKD3D_PIPELINE_DIRTY_LINE_COVERAGE;
     }
 
     /* If no render targets are bound, we use PSO state to determine the sample count, but we do
@@ -8406,6 +8411,8 @@ static void d3d12_command_list_update_hoisted_descriptors(struct d3d12_command_l
     bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS;
 }
 
+static void d3d12_command_list_push_line_coverage(struct d3d12_command_list *list);
+
 static void d3d12_command_list_update_descriptors(struct d3d12_command_list *list)
 {
     struct vkd3d_pipeline_bindings *bindings = d3d12_command_list_get_bindings(list, list->active_pipeline_type);
@@ -8460,6 +8467,10 @@ static void d3d12_command_list_update_descriptors(struct d3d12_command_list *lis
         if (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE)
             d3d12_command_list_update_inline_redzone(list, bindings);
     }
+
+    if ((bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_LINE_COVERAGE) && bindings == &list->graphics_bindings &&
+            d3d12_command_list_has_line_coverage(list))
+        d3d12_command_list_push_line_coverage(list);
 }
 
 static void d3d12_command_list_check_pre_compute_barrier(
@@ -8534,6 +8545,7 @@ static void d3d12_command_list_push_line_coverage(struct d3d12_command_list *lis
     const struct d3d12_root_signature *root_signature = list->graphics_bindings.root_signature;
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const VkViewport *viewport = &list->dynamic_state.viewports[0];
+    VkPushDataInfoEXT info;
     float size[2];
 
     if (!root_signature || root_signature->line_coverage_offset != list->state->graphics.line_coverage_offset)
@@ -8541,8 +8553,22 @@ static void d3d12_command_list_push_line_coverage(struct d3d12_command_list *lis
 
     size[0] = viewport->width < 0.0f ? -viewport->width : viewport->width;
     size[1] = viewport->height < 0.0f ? -viewport->height : viewport->height;
-    VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer, root_signature->graphics.vk_pipeline_layout,
-            VK_SHADER_STAGE_GEOMETRY_BIT, root_signature->line_coverage_offset, sizeof(size), size));
+    if (d3d12_device_use_descriptor_heap(list->device))
+    {
+        memset(&info, 0, sizeof(info));
+        info.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
+        info.offset = root_signature->line_coverage_offset;
+        info.data.address = size;
+        info.data.size = sizeof(size);
+        VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &info));
+    }
+    else
+    {
+        VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer, root_signature->graphics.vk_pipeline_layout,
+                VK_SHADER_STAGE_GEOMETRY_BIT, root_signature->line_coverage_offset, sizeof(size), size));
+    }
+
+    list->graphics_bindings.dirty_flags &= ~VKD3D_PIPELINE_DIRTY_LINE_COVERAGE;
 }
 
 static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *list)
@@ -14897,9 +14923,6 @@ static void d3d12_command_list_set_root_signature(struct d3d12_command_list *lis
 
     if (root_signature)
         bindings->static_sampler_set = root_signature->vk_sampler_set;
-
-    if (bindings == &list->graphics_bindings && d3d12_command_list_has_line_coverage(list))
-        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_VIEWPORT;
 
     d3d12_command_list_invalidate_root_parameters(list, bindings, true, NULL);
 }

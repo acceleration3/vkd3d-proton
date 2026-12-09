@@ -1412,6 +1412,11 @@ HRESULT WINAPI DLLEXPORT vkd3d_proton_get_null_root_descriptor_vas(ID3D12Device 
     return vkd3d_get_null_root_descriptor_vas(device, read_va, write_va);
 }
 
+BOOL WINAPI DLLEXPORT vkd3d_proton_uses_descriptor_heap(ID3D12Device *device)
+{
+    return vkd3d_uses_descriptor_heap(device);
+}
+
 HRESULT WINAPI DLLEXPORT vkd3d_proton_create_exported_heap(ID3D12Device *device, const D3D12_HEAP_DESC *desc,
         int *fd, REFIID iid, void **heap)
 {

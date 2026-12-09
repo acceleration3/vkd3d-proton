@@ -1022,6 +1022,11 @@ bool d3d12_device_emulates_line_coverage(struct d3d12_device *device)
             device->device_info.features2.features.geometryShader;
 }
 
+BOOL vkd3d_uses_descriptor_heap(ID3D12Device *iface)
+{
+    return iface && d3d12_device_use_descriptor_heap(impl_from_ID3D12Device((d3d12_device_iface *)iface));
+}
+
 static D3D12_VARIABLE_SHADING_RATE_TIER d3d12_device_determine_variable_shading_rate_tier(struct d3d12_device *device)
 {
     if (!d3d12_device_supports_variable_shading_rate_tier_1(device))

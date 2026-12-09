@@ -181,6 +181,9 @@ HRESULT vkd3d_set_indirect_va_table(ID3D12GraphicsCommandList *list, UINT64 tabl
 UINT vkd3d_get_root_descriptor_vas(ID3D12GraphicsCommandList *list, BOOL compute, UINT64 *vas, UINT capacity);
 HRESULT vkd3d_get_null_root_descriptor_vas(ID3D12Device *device, UINT64 *read_va, UINT64 *write_va);
 
+/* For tests: whether the device binds descriptors through VK_EXT_descriptor_heap. */
+BOOL vkd3d_uses_descriptor_heap(ID3D12Device *device);
+
 HRESULT vkd3d_serialize_root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc,
         D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob **blob, ID3DBlob **error_blob);
 HRESULT vkd3d_create_root_signature_deserializer(const void *data, SIZE_T data_size,
