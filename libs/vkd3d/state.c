@@ -5244,6 +5244,57 @@ static int d3d12_pipeline_state_add_coverage_geometry(struct d3d12_pipeline_stat
     return AV_FC_OK;
 }
 
+/* The primitives the rasterizer receives: a geometry shader's output, else a tessellation evaluation stage's, whose
+ * point mode the hull shader may declare instead, else the input assembler's. */
+static VkPrimitiveTopology d3d12_graphics_pipeline_state_rasterized_topology(
+        const struct d3d12_graphics_pipeline_state *graphics)
+{
+    uint32_t flags = 0, emits = 0;
+    unsigned int i;
+
+    for (i = 0; i < graphics->stage_count; i++)
+    {
+        switch (graphics->cached_desc.bytecode_stages[i])
+        {
+            case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
+                flags = graphics->code[i].meta.flags;
+                break;
+            case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
+                flags = graphics->code[i].meta.flags | (flags & VKD3D_SHADER_META_FLAG_POINT_MODE_TESSELLATION);
+                emits = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+                break;
+            case VK_SHADER_STAGE_GEOMETRY_BIT:
+                flags = graphics->code[i].meta.flags;
+                emits = VK_SHADER_STAGE_GEOMETRY_BIT;
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (emits == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT && (flags & VKD3D_SHADER_META_FLAG_POINT_MODE_TESSELLATION))
+        return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    if (emits)
+    {
+        if (flags & VKD3D_SHADER_META_FLAG_EMITS_LINES)
+            return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        if (flags & VKD3D_SHADER_META_FLAG_EMITS_TRIANGLES || emits == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+            return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    }
+    switch (graphics->primitive_topology_type)
+    {
+        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT:
+            return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE:
+            return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE:
+            return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        default:
+            return VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    }
+}
+
 /* The pixel shader computes the coverage of the forced sample count's standard pattern from its triangle. A
  * geometry stage hands it the triangle in Direct3D's fixed point, whose edge functions and top-left rule decide
  * every sample as a Direct3D rasterizer does, and the clip distances it clips each sample with; it also grows each
@@ -5272,8 +5323,7 @@ static HRESULT d3d12_pipeline_state_compute_coverage(struct d3d12_pipeline_state
     producer = d3d12_graphics_pipeline_state_stage_index(graphics, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT);
     if (producer == UINT32_MAX)
         producer = d3d12_graphics_pipeline_state_stage_index(graphics, VK_SHADER_STAGE_VERTEX_BIT);
-    else if (graphics->code[producer].meta.flags &
-            (VKD3D_SHADER_META_FLAG_EMITS_LINES | VKD3D_SHADER_META_FLAG_POINT_MODE_TESSELLATION))
+    if (d3d12_graphics_pipeline_state_rasterized_topology(graphics) != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         producer = UINT32_MAX;
 
     if (producer != UINT32_MAX && d3d12_pipeline_state_adds_coverage_geometry(state))
@@ -5418,9 +5468,7 @@ static void d3d12_pipeline_state_add_line_coverage(struct d3d12_pipeline_state *
             !graphics->code[producer].size || !graphics->code[fragment].size)
         return;
 
-    if (graphics->cached_desc.bytecode_stages[producer] == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT &&
-            (!(graphics->code[producer].meta.flags & VKD3D_SHADER_META_FLAG_EMITS_LINES) ||
-             (graphics->code[producer].meta.flags & VKD3D_SHADER_META_FLAG_POINT_MODE_TESSELLATION)))
+    if (d3d12_graphics_pipeline_state_rasterized_topology(graphics) != VK_PRIMITIVE_TOPOLOGY_LINE_LIST)
         return;
 
     status = av_lc_reflect(graphics->code[producer].code, graphics->code[producer].size / sizeof(uint32_t),
