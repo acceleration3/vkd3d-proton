@@ -2631,6 +2631,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
             physical_device_info->device_generated_commands_features.deviceGeneratedCommands = VK_FALSE;
         if (strstr(withheld, "sparseResidencyBuffer"))
             features->sparseResidencyBuffer = VK_FALSE;
+        if (strstr(withheld, "conditionalRendering"))
+            physical_device_info->conditional_rendering_features.conditionalRendering = VK_FALSE;
     }
 
     /* Don't need or require this. Dynamic patch control points is nice, but not required. */

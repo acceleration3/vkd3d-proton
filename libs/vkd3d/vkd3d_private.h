@@ -1361,15 +1361,17 @@ HRESULT vkd3d_null_root_descriptors_init(struct vkd3d_null_root_descriptors *nul
 void vkd3d_null_root_descriptors_cleanup(struct vkd3d_null_root_descriptors *null_descriptors,
         struct d3d12_device *device);
 
-/* What the ExecuteIndirect patch and emulated state passes read for what a call does not give them: a count of
- * UINT32_MAX for a call without a count buffer, which leaves the call's maximum, and a translation table mapping
- * every address to itself for a list without the embedder's. A pass is never handed address 0 with a branch to skip
- * reading through it, since a compiler may hoist the read above the branch and make the GPU read address 0. */
+/* What the ExecuteIndirect passes read for what a call does not give them: a count of UINT32_MAX for a call without
+ * a count buffer, which leaves the call's maximum, a predicate that passes for a list without one, and a translation
+ * table mapping every address to itself for a list without the embedder's. A pass is never handed address 0 with a
+ * branch to skip reading through it, since a compiler may hoist the read above the branch and make the GPU read
+ * address 0. */
 struct vkd3d_indirect_defaults
 {
     VkBuffer buffer;
     struct vkd3d_device_memory_allocation memory;
     VkDeviceAddress count_va;
+    VkDeviceAddress predicate_va;
     VkDeviceAddress identity_table_va;
 };
 
@@ -5186,7 +5188,6 @@ enum vkd3d_predicate_command_type
     VKD3D_PREDICATE_COMMAND_DRAW_INDIRECT,
     VKD3D_PREDICATE_COMMAND_DRAW_INDIRECT_COUNT,
     VKD3D_PREDICATE_COMMAND_DISPATCH,
-    VKD3D_PREDICATE_COMMAND_DISPATCH_INDIRECT,
     VKD3D_PREDICATE_COMMAND_COUNT
 };
 
@@ -5245,9 +5246,11 @@ struct vkd3d_multi_dispatch_indirect_args
 {
     VkDeviceAddress indirect_va;
     VkDeviceAddress count_va;
+    VkDeviceAddress predicate_va;
     VkDeviceAddress output_va;
     uint32_t stride_words;
     uint32_t max_commands;
+    uint32_t mesh;
 };
 
 struct vkd3d_multi_dispatch_indirect_ops

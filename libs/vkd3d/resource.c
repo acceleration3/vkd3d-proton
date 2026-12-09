@@ -240,12 +240,12 @@ void vkd3d_null_root_descriptors_cleanup(struct vkd3d_null_root_descriptors *nul
     memset(null_descriptors, 0, sizeof(*null_descriptors));
 }
 
-/* The words behind vkd3d_indirect_defaults, laid out as the passes read them: a count, then a translation table
- * (cs_va_translation.h) of one range from address 0 over every address to itself. */
+/* The words behind vkd3d_indirect_defaults, laid out as the passes read them: a count, a predicate, then a translation
+ * table (cs_va_translation.h) of one range from address 0 over every address to itself. */
 struct vkd3d_indirect_defaults_words
 {
     uint32_t count;
-    uint32_t pad;
+    uint32_t predicate;
     struct
     {
         uint32_t range_count;
@@ -282,12 +282,14 @@ HRESULT vkd3d_indirect_defaults_init(struct vkd3d_indirect_defaults *defaults, s
     words = mapped;
     memset(words, 0, sizeof(*words));
     words->count = UINT32_MAX;
+    words->predicate = 1;
     words->identity_table.range_count = 1;
     words->identity_table.bytes = UINT64_MAX;
     VK_CALL(vkUnmapMemory(device->vk_device, defaults->memory.vk_memory));
 
     va = vkd3d_get_buffer_device_address(device, defaults->buffer);
     defaults->count_va = va + offsetof(struct vkd3d_indirect_defaults_words, count);
+    defaults->predicate_va = va + offsetof(struct vkd3d_indirect_defaults_words, predicate);
     defaults->identity_table_va = va + offsetof(struct vkd3d_indirect_defaults_words, identity_table);
     return S_OK;
 

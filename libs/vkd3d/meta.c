@@ -1864,7 +1864,6 @@ static HRESULT vkd3d_predicate_ops_init(struct vkd3d_predicate_ops *meta_predica
         { 1, VK_FALSE, VK_FALSE }, /* VKD3D_PREDICATE_OP_DRAW_INDIRECT */
         { 1, VK_TRUE,  VK_TRUE  }, /* VKD3D_PREDICATE_OP_DRAW_INDIRECT_COUNT, bounded by the call's maximum */
         { 3, VK_FALSE, VK_FALSE }, /* VKD3D_PREDICATE_OP_DISPATCH */
-        { 3, VK_TRUE,  VK_FALSE }, /* VKD3D_PREDICATE_OP_DISPATCH_INDIRECT */
     };
 
     static const VkSpecializationMapEntry spec_map[] =

@@ -9232,9 +9232,13 @@ static void d3d12_command_list_check_index_buffer_strip_cut_value(struct d3d12_c
     }
 }
 
-static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_command_list *list,
+/* The group counts each of max_commands dispatches or mesh dispatches at indirect_args runs, written to scratch:
+ * 0 for a command at or past the count at count_va or with the predicate at predicate_va failed, and bounded as
+ * cs_indirect_groups.h says otherwise. Every indirect dispatch outside device generated commands reads its counts
+ * from here, never from the application's arguments. */
+static bool d3d12_command_list_emit_multi_dispatch_indirect(struct d3d12_command_list *list,
         VkDeviceAddress indirect_args, uint32_t stride, uint32_t max_commands,
-        VkDeviceAddress count_arg,
+        VkDeviceAddress count_va, VkDeviceAddress predicate_va, bool mesh,
         struct vkd3d_scratch_allocation *scratch)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
@@ -9268,10 +9272,12 @@ static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_c
     }
 
     args.indirect_va = indirect_args;
-    args.count_va = count_arg;
+    args.count_va = count_va;
+    args.predicate_va = predicate_va;
     args.output_va = scratch->va;
     args.stride_words = stride / sizeof(uint32_t);
     args.max_commands = max_commands;
+    args.mesh = mesh;
 
     VK_CALL(vkCmdBindPipeline(vk_patch_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
             pipeline_info.vk_pipeline));
@@ -18772,11 +18778,11 @@ static void d3d12_command_list_generate_indirect_commands(
 
     /* Don't try to batch if we have predication since it's just needless complexity.
      * Don't do this on tilers since we'll be introducing more technically unnecessary render pass flushes.
-     * A counted call takes the patch pass, which a batched call cannot. */
+     * A counted call or a mesh dispatch takes the patch pass, which a batched call cannot. */
     if (!list->predication.va && dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL && !list->indirect_va_table && !count_buffer &&
         !d3d12_command_signature_sets_root_descriptors(signature) &&
         !list->device->workarounds.tiler_suspend_resume &&
-        !explicit_preprocess && list->state && list->state->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE)
+        !explicit_preprocess && list->state && list->state->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS)
     {
         /* FIXME: Will not work if doing indirect breadcrumb trace, but that's not merged. */
         struct vkd3d_dgc_batch_draw *draw;
@@ -18867,12 +18873,14 @@ static void d3d12_command_list_generate_indirect_commands(
         }
     }
 
-    /* A dispatch's group counts go through the patch pass too, which bounds them. So does an application's count:
+    /* A dispatch's or mesh dispatch's group counts go through the patch pass too, which bounds them. So does an
+     * application's count:
      * the device reads at most maxSequenceCount from sequenceCountAddress (VUID-VkGeneratedCommandsInfoEXT-
      * sequenceCountAddress-11068), where D3D12 runs min(count, MaxCommandCount) commands. */
     if ((signature->state_template.dgc.stride != signature->desc.ByteStride && max_command_count > 1) ||
             patch_args.debug_tag || require_va_translation || d3d12_command_signature_sets_root_descriptors(signature) ||
-            signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE || count_buffer)
+            signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE ||
+            signature->pipeline_type == VKD3D_PIPELINE_TYPE_MESH_GRAPHICS || count_buffer)
     {
         require_patch = true;
     }
@@ -19531,7 +19539,21 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
         return;
     }
 
-    if (list->predication.fallback_enabled)
+    if (last_arg_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ||
+            last_arg_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
+    {
+        /* The count, the predicate and the bounds of each command's group counts are applied in one pass, after
+         * which the commands are read from what it wrote. */
+        if (!d3d12_command_list_emit_multi_dispatch_indirect(list,
+                arg_impl->res.va + arg_buffer_offset, unrolled_stride, max_command_count,
+                count_buffer ? count_impl->res.va + count_buffer_offset : list->device->indirect_defaults.count_va,
+                list->predication.fallback_enabled ? list->predication.va : list->device->indirect_defaults.predicate_va,
+                last_arg_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, &scratch))
+            return;
+
+        unrolled_stride = sizeof(VkDispatchIndirectCommand);
+    }
+    else if (list->predication.fallback_enabled)
     {
         union vkd3d_predicate_command_direct_args args;
         enum vkd3d_predicate_command_type type;
@@ -19554,12 +19576,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
                 }
                 break;
 
-            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
-            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
-                type = VKD3D_PREDICATE_COMMAND_DISPATCH_INDIRECT;
-                indirect_va = arg_impl->res.va + arg_buffer_offset;
-                break;
-
             default:
                 FIXME("Ignoring unhandled argument type %#x.\n", last_arg_desc->Type);
                 return;
@@ -19570,24 +19586,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     }
     else if (count_buffer)
     {
-        /* Unroll to N normal indirect dispatches, use count buffer to mask dispatches to (0, 0, 0).
-         * Can use this path for indirect trace rays as well since as needed. */
-        if (last_arg_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)
-        {
-            if (!d3d12_command_list_emit_multi_dispatch_indirect_count(list,
-                    arg_impl->res.va + arg_buffer_offset,
-                    unrolled_stride, max_command_count,
-                    count_impl->res.va + count_buffer_offset, &scratch))
-                return;
-
-            unrolled_stride = sizeof(VkDispatchIndirectCommand);
-        }
-        else
-        {
-            scratch.buffer = count_impl->res.vk_buffer;
-            scratch.offset = count_impl->mem.offset + count_buffer_offset;
-            scratch.va = count_impl->res.va + count_buffer_offset;
-        }
+        scratch.buffer = count_impl->res.vk_buffer;
+        scratch.offset = count_impl->mem.offset + count_buffer_offset;
+        scratch.va = count_impl->res.va + count_buffer_offset;
     }
     else
     {
@@ -19650,20 +19651,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
                 break;
             }
 
-            if (count_buffer || list->predication.fallback_enabled)
-            {
-                VK_CALL(vkCmdDrawMeshTasksIndirectCountEXT(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
-            else
-            {
-                /* Not very useful to do MDI without state change with mesh shaders, but ...
-                 * Has to work. */
-                VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer,
-                        scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
+            VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer,
+                    scratch.buffer, scratch.offset, max_command_count, unrolled_stride));
             break;
 
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:

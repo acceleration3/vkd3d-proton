@@ -1,5 +1,7 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+#include "cs_indirect_groups.h"
 
 layout(local_size_x = 32) in;
 
@@ -18,30 +20,35 @@ layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer Ind
 	uint value;
 };
 
+// count is the application's count or one of UINT32_MAX, predicate the list's predicate or one that passes.
 layout(push_constant) uniform Registers
 {
 	Indirect indirect;
 	IndirectCount count;
+	IndirectCount predicate;
 	IndirectOutput out_dispatch;
 	uint stride_words;
 	uint max_commands;
+	uint mesh;
 };
 
+// The group counts of each of the commands an indirect dispatch names, as they run: 0 past the count or with the
+// predicate failed, bounded by indirect_groups otherwise.
 void main()
 {
 	uint cmd_index = gl_GlobalInvocationID.x;
 	if (cmd_index >= max_commands)
 		return;
 
-	uint indirect_count = count.value;
+	uint indirect_count = predicate.value != 0u ? count.value : 0u;
 
 	uint offset = cmd_index * stride_words;
 	uvec3 wgs;
 	if (cmd_index < indirect_count)
 	{
-		wgs = uvec3(indirect.values[offset + 0],
+		wgs = indirect_groups(uvec3(indirect.values[offset + 0],
 				indirect.values[offset + 1],
-				indirect.values[offset + 2]);
+				indirect.values[offset + 2]), mesh != 0u);
 	}
 	else
 	{
@@ -52,5 +59,3 @@ void main()
 	out_dispatch.values[3 * cmd_index + 1] = wgs.y;
 	out_dispatch.values[3 * cmd_index + 2] = wgs.z;
 }
-
-
