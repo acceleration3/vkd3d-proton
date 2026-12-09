@@ -1036,6 +1036,27 @@ bool d3d12_device_pushes_viewport_size(struct d3d12_device *device)
     return d3d12_device_emulates_line_coverage(device) || d3d12_device_dilates_coverage(device);
 }
 
+/* Line coverage emulation, the computed coverage of forced sample counts and the rasterized stream swap rewrite
+ * a pipeline's SPIR-V, or add stages to it, from what the device can do, so SPIR-V cached for a pipeline is only
+ * that pipeline's on a device that can do the same. */
+static uint64_t d3d12_device_hash_spirv_rewrites(struct d3d12_device *device, uint64_t key)
+{
+    const VkPhysicalDeviceLimits *limits = &device->device_info.properties2.properties.limits;
+
+    key = hash_fnv1_iterate_u32(key, device->device_info.line_rasterization_features.smoothLines);
+    key = hash_fnv1_iterate_u32(key, device->device_info.features2.features.geometryShader);
+    key = hash_fnv1_iterate_u32(key, device->device_info.barycentric_features_khr.fragmentShaderBarycentric);
+    key = hash_fnv1_iterate_u32(key, device->vk_info.EXT_conservative_rasterization);
+    key = hash_fnv1_iterate_u32(key, device->vk_info.rasterization_stream);
+    key = hash_fnv1_iterate_u32(key, limits->framebufferNoAttachmentsSampleCounts);
+    key = hash_fnv1_iterate_u32(key, limits->subPixelPrecisionBits);
+    key = hash_fnv1_iterate_u32(key, limits->maxPushConstantsSize);
+    key = hash_fnv1_iterate_u32(key, device->device_info.descriptor_heap_properties.maxPushDataSize);
+    key = hash_fnv1_iterate_u32(key, limits->maxFragmentInputComponents);
+    key = hash_fnv1_iterate_u32(key, limits->maxGeometryOutputComponents);
+    return hash_fnv1_iterate_u32(key, limits->maxGeometryTotalOutputComponents);
+}
+
 BOOL vkd3d_uses_descriptor_heap(ID3D12Device *iface)
 {
     return iface && d3d12_device_use_descriptor_heap(impl_from_ID3D12Device((d3d12_device_iface *)iface));
@@ -10713,7 +10734,7 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
         key = hash_fnv1_iterate_string(key, env);
     }
 
-    device->shader_interface_key = key;
+    device->shader_interface_key = d3d12_device_hash_spirv_rewrites(device, key);
 }
 
 static bool d3d12_device_supports_feature_level(struct d3d12_device *device, D3D_FEATURE_LEVEL feature_level)
