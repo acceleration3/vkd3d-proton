@@ -389,7 +389,7 @@ static HRESULT d3d12_root_signature_create_graphics_layout(struct d3d12_root_sig
     VkPushConstantRange ranges[2];
     uint32_t count = 0, offset;
 
-    root_signature->viewport_size_offset = UINT32_MAX;
+    root_signature->viewport_offset = UINT32_MAX;
 
     ranges[0].stageFlags = layout->push_constant_range.stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS;
     ranges[0].offset = layout->push_constant_range.offset;
@@ -408,13 +408,13 @@ static HRESULT d3d12_root_signature_create_graphics_layout(struct d3d12_root_sig
         count++;
     }
 
-    offset = ranges[0].stageFlags ? align(ranges[0].offset + ranges[0].size, 8) : 0;
-    if (d3d12_device_pushes_viewport_size(device) && offset + 2 * sizeof(float) <= limits->maxPushConstantsSize)
+    offset = ranges[0].stageFlags ? align(ranges[0].offset + ranges[0].size, sizeof(float[4])) : 0;
+    if (d3d12_device_pushes_viewport(device) && offset + sizeof(float[4]) <= limits->maxPushConstantsSize)
     {
         ranges[count].stageFlags = VK_SHADER_STAGE_GEOMETRY_BIT;
         ranges[count].offset = offset;
-        ranges[count].size = 2 * sizeof(float);
-        root_signature->viewport_size_offset = offset;
+        ranges[count].size = sizeof(float[4]);
+        root_signature->viewport_offset = offset;
         count++;
     }
 
@@ -1734,25 +1734,25 @@ static void d3d12_root_signature_update_bind_point_layout(struct d3d12_bind_poin
         layout->push_constant_range = *push_range;
 }
 
-/* The geometry stages of antialiased line emulation and of coverage dilation read the viewport size from push
- * data after everything else the root signature pushes, as they read it from a push constant range of its own on
- * the legacy path. */
-static void d3d12_root_signature_init_heap_viewport_size(struct d3d12_root_signature *root_signature)
+/* The geometry stages of antialiased line emulation and of computed coverage read the viewport, its size and then
+ * its center, from push data after everything else the root signature pushes, as they read it from a push constant
+ * range of its own on the legacy path. */
+static void d3d12_root_signature_init_heap_viewport(struct d3d12_root_signature *root_signature)
 {
     struct d3d12_device *device = root_signature->device;
     uint32_t offset;
 
-    root_signature->viewport_size_offset = UINT32_MAX;
-    if (!d3d12_device_pushes_viewport_size(device))
+    root_signature->viewport_offset = UINT32_MAX;
+    if (!d3d12_device_pushes_viewport(device))
         return;
 
     offset = root_signature->descriptor_table_offset + root_signature->descriptor_table_count * sizeof(uint32_t);
     if (root_signature->heap.redzone_style == VKD3D_ROOT_SIGNATURE_HEAP_REDZONE_STYLE_INLINE)
         offset = max(offset, root_signature->heap.redzone_inline_heap_offset + sizeof(VkDeviceAddress) + sizeof(uint32_t));
-    offset = align(offset, 2 * sizeof(float));
+    offset = align(offset, sizeof(float[4]));
 
-    if (offset + 2 * sizeof(float) <= device->device_info.descriptor_heap_properties.maxPushDataSize)
-        root_signature->viewport_size_offset = offset;
+    if (offset + sizeof(float[4]) <= device->device_info.descriptor_heap_properties.maxPushDataSize)
+        root_signature->viewport_offset = offset;
 }
 
 static HRESULT d3d12_root_signature_init_global_mappings(struct d3d12_root_signature *root_signature,
@@ -2016,7 +2016,7 @@ static HRESULT d3d12_root_signature_init_global(struct d3d12_root_signature *roo
         if (FAILED(hr = d3d12_root_signature_init_global_mappings(root_signature, &info)))
             return hr;
 
-        d3d12_root_signature_init_heap_viewport_size(root_signature);
+        d3d12_root_signature_init_heap_viewport(root_signature);
 
         /* Only relevant to be able to share some code between heap and legacy. */
         root_signature->graphics.vk_push_stages = VK_SHADER_STAGE_ALL;
@@ -5141,7 +5141,8 @@ static bool d3d12_pipeline_state_adds_coverage_geometry(const struct d3d12_pipel
 {
     const struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
 
-    return state->device->device_info.features2.features.geometryShader &&
+    return d3d12_device_computes_coverage_in_geometry(state->device) &&
+            state->root_signature->viewport_offset != UINT32_MAX &&
             !(graphics->stage_flags & VK_SHADER_STAGE_GEOMETRY_BIT) &&
             (graphics->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ||
              graphics->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH);
@@ -5187,7 +5188,7 @@ static int d3d12_pipeline_state_add_coverage_geometry(struct d3d12_pipeline_stat
     struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
     struct av_fc_pixel_inputs inputs;
     uint32_t *gs_words = NULL, components;
-    struct av_fc_dilation dilation;
+    struct av_fc_viewport viewport;
     struct vkd3d_shader_code *gs;
     size_t gs_count = 0;
     unsigned int i;
@@ -5212,9 +5213,9 @@ static int d3d12_pipeline_state_add_coverage_geometry(struct d3d12_pipeline_stat
         graphics->dilates_coverage = false;
     }
 
-    av_fc_plan_dilation(limits->subPixelPrecisionBits, state->root_signature->viewport_size_offset, &dilation);
-    if ((status = av_fc_build_geometry_shader(varyings, count, &inputs, layout,
-            graphics->dilates_coverage ? &dilation : NULL, &gs_words, &gs_count)))
+    av_fc_plan_viewport(limits->subPixelPrecisionBits, state->root_signature->viewport_offset,
+            graphics->dilates_coverage, &viewport);
+    if ((status = av_fc_build_geometry_shader(varyings, count, &inputs, layout, &viewport, &gs_words, &gs_count)))
         return status;
 
     i = graphics->stage_count++;
@@ -5228,19 +5229,17 @@ static int d3d12_pipeline_state_add_coverage_geometry(struct d3d12_pipeline_stat
     gs->meta.gs_input_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     gs->meta.flags = VKD3D_SHADER_META_FLAG_EMITS_TRIANGLES;
     graphics->stage_flags |= VK_SHADER_STAGE_GEOMETRY_BIT;
-
-    if (graphics->dilates_coverage)
-    {
-        graphics->pushes_viewport_size = true;
-        graphics->viewport_size_offset = state->root_signature->viewport_size_offset;
-    }
+    graphics->pushes_viewport = true;
+    graphics->viewport_offset = state->root_signature->viewport_offset;
     return AV_FC_OK;
 }
 
-/* The pixel shader computes the coverage of the forced sample count's standard pattern from the triangle's
- * barycentrics. A geometry stage hands it those, and the clip distances it clips each sample with, wherever the
- * device lacks fragment shader barycentrics or conservative rasterization or the last vertex stage clips; it
- * also grows each triangle by half a pixel where the device cannot rasterize conservatively. */
+/* The pixel shader computes the coverage of the forced sample count's standard pattern from its triangle. A
+ * geometry stage hands it the triangle in Direct3D's fixed point, whose edge functions and top-left rule decide
+ * every sample as a Direct3D rasterizer does, and the clip distances it clips each sample with; it also grows each
+ * triangle by half a pixel where the device cannot rasterize conservatively. Only where no geometry stage can be
+ * added (the pipeline has its own, or tessellation emits lines or points) does the pixel shader fall back to the
+ * fragment shader barycentrics of a conservatively rasterized triangle. */
 static HRESULT d3d12_pipeline_state_compute_coverage(struct d3d12_pipeline_state *state)
 {
     struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
@@ -5272,7 +5271,7 @@ static HRESULT d3d12_pipeline_state_compute_coverage(struct d3d12_pipeline_state
                 graphics->code[producer].size / sizeof(uint32_t), AV_LC_SC_OUTPUT, varyings, ARRAY_SIZE(varyings), &found));
     if (status == AV_FC_OK)
         clip_planes = av_fc_planes(varyings, found, AV_LC_KIND_CLIP);
-    if (status == AV_FC_OK && (!d3d12_device_rasterizes_coverage(device) || clip_planes))
+    if (status == AV_FC_OK)
     {
         status = d3d12_pipeline_state_add_coverage_geometry(state, fragment, varyings, found, &layout);
         if (status == AV_FC_OK)
@@ -5291,9 +5290,10 @@ static HRESULT d3d12_pipeline_state_compute_coverage(struct d3d12_pipeline_state
         if (!d3d12_device_rasterizes_coverage(device))
             FIXME("ForcedSampleCount %u: no geometry stage hands the pixel shader its barycentrics (%d), rasterizing "
                     "at the highest count the device has without attachments.\n", graphics->computed_coverage, status);
-        else if (clip_planes)
-            FIXME("ForcedSampleCount %u: no geometry stage hands the pixel shader its clip distances (%d), samples "
-                    "are not clipped.\n", graphics->computed_coverage, status);
+        else
+            FIXME("ForcedSampleCount %u: no geometry stage hands the pixel shader its triangle in fixed point (%d), "
+                    "samples on an edge are not decided by the top-left rule%s.\n", graphics->computed_coverage, status,
+                    clip_planes ? " and samples are not clipped" : "");
     }
     graphics->ms_desc.rasterizationSamples = d3d12_graphics_pipeline_state_coverage_samples(graphics, device);
 
@@ -5374,7 +5374,7 @@ static bool d3d12_pipeline_state_wants_line_coverage(struct d3d12_pipeline_state
         return false;
     }
 
-    if (state->root_signature->viewport_size_offset == UINT32_MAX)
+    if (state->root_signature->viewport_offset == UINT32_MAX)
     {
         FIXME_ONCE("No push constant room for antialiased lines, drawing them aliased.\n");
         return false;
@@ -5432,7 +5432,7 @@ static void d3d12_pipeline_state_add_line_coverage(struct d3d12_pipeline_state *
 
     if (status == AV_LC_OK)
         status = av_lc_build_geometry_shader(varyings, found, 0, location,
-                state->root_signature->viewport_size_offset, &gs_words, &gs_count);
+                state->root_signature->viewport_offset, &gs_words, &gs_count);
 
     if (status != AV_LC_OK)
     {
@@ -5465,8 +5465,8 @@ static void d3d12_pipeline_state_add_line_coverage(struct d3d12_pipeline_state *
     if (graphics->rs_conservative_info.sType)
         vk_remove_struct(&graphics->rs_desc, VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT);
 
-    graphics->pushes_viewport_size = true;
-    graphics->viewport_size_offset = state->root_signature->viewport_size_offset;
+    graphics->pushes_viewport = true;
+    graphics->viewport_offset = state->root_signature->viewport_offset;
 }
 
 static HRESULT d3d12_pipeline_state_graphics_create_shader_stages(
@@ -6005,8 +6005,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
                 }
                 graphics->computed_coverage = forced.Count;
                 graphics->dilates_coverage = d3d12_device_dilates_coverage(state->device) &&
-                        d3d12_pipeline_state_adds_coverage_geometry(state) &&
-                        state->root_signature->viewport_size_offset != UINT32_MAX;
+                        d3d12_pipeline_state_adds_coverage_geometry(state);
             }
         }
     }

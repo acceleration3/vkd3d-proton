@@ -6333,8 +6333,8 @@ static void d3d12_command_list_invalidate_push_constants(struct vkd3d_pipeline_b
 
     /* The viewport size the geometry stages of line coverage and coverage dilation read sits beside the
      * root data, so whatever overwrote the root data may have overwritten it too. */
-    if (bindings->root_signature->viewport_size_offset != UINT32_MAX)
-        bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_VIEWPORT_SIZE;
+    if (bindings->root_signature->viewport_offset != UINT32_MAX)
+        bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_VIEWPORT_PUSH;
 }
 
 void d3d12_command_list_invalidate_root_parameters(struct d3d12_command_list *list,
@@ -7717,10 +7717,10 @@ static void d3d12_command_list_check_vbo_alignment(struct d3d12_command_list *li
     }
 }
 
-static bool d3d12_command_list_pushes_viewport_size(const struct d3d12_command_list *list)
+static bool d3d12_command_list_pushes_viewport(const struct d3d12_command_list *list)
 {
     return list->state && list->state->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS &&
-            list->state->graphics.pushes_viewport_size;
+            list->state->graphics.pushes_viewport;
 }
 
 static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_list *list,
@@ -7837,8 +7837,8 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
         list->dynamic_state.dirty_flags |= new_active_flags & ~list->dynamic_state.active_flags;
         list->command_buffer_pipeline = vk_pipeline;
 
-        if (d3d12_command_list_pushes_viewport_size(list))
-            list->graphics_bindings.dirty_flags |= VKD3D_PIPELINE_DIRTY_VIEWPORT_SIZE;
+        if (d3d12_command_list_pushes_viewport(list))
+            list->graphics_bindings.dirty_flags |= VKD3D_PIPELINE_DIRTY_VIEWPORT_PUSH;
     }
 
     /* If no render targets are bound, we use PSO state to determine the sample count, but we do
@@ -8430,7 +8430,7 @@ static void d3d12_command_list_update_hoisted_descriptors(struct d3d12_command_l
     bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS;
 }
 
-static void d3d12_command_list_push_viewport_size(struct d3d12_command_list *list);
+static void d3d12_command_list_push_viewport(struct d3d12_command_list *list);
 
 static void d3d12_command_list_update_descriptors(struct d3d12_command_list *list)
 {
@@ -8487,9 +8487,9 @@ static void d3d12_command_list_update_descriptors(struct d3d12_command_list *lis
             d3d12_command_list_update_inline_redzone(list, bindings);
     }
 
-    if ((bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_VIEWPORT_SIZE) && bindings == &list->graphics_bindings &&
-            d3d12_command_list_pushes_viewport_size(list))
-        d3d12_command_list_push_viewport_size(list);
+    if ((bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_VIEWPORT_PUSH) && bindings == &list->graphics_bindings &&
+            d3d12_command_list_pushes_viewport(list))
+        d3d12_command_list_push_viewport(list);
 }
 
 static void d3d12_command_list_check_pre_compute_barrier(
@@ -8559,35 +8559,39 @@ static bool d3d12_command_list_update_raygen_state(struct d3d12_command_list *li
     return true;
 }
 
-static void d3d12_command_list_push_viewport_size(struct d3d12_command_list *list)
+static void d3d12_command_list_push_viewport(struct d3d12_command_list *list)
 {
     const struct d3d12_root_signature *root_signature = list->graphics_bindings.root_signature;
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const VkViewport *viewport = &list->dynamic_state.viewports[0];
     VkPushDataInfoEXT info;
-    float size[2];
+    float values[4];
 
-    if (!root_signature || root_signature->viewport_size_offset != list->state->graphics.viewport_size_offset)
+    if (!root_signature || root_signature->viewport_offset != list->state->graphics.viewport_offset)
         return;
 
-    size[0] = viewport->width < 0.0f ? -viewport->width : viewport->width;
-    size[1] = viewport->height < 0.0f ? -viewport->height : viewport->height;
+    /* Its size, as antialiased lines read it, and its center, from which the rasterizer computes window coordinates
+     * as the coverage of forced sample counts computes them. */
+    values[0] = viewport->width < 0.0f ? -viewport->width : viewport->width;
+    values[1] = viewport->height < 0.0f ? -viewport->height : viewport->height;
+    values[2] = viewport->x + viewport->width * 0.5f;
+    values[3] = viewport->y + viewport->height * 0.5f;
     if (d3d12_device_use_descriptor_heap(list->device))
     {
         memset(&info, 0, sizeof(info));
         info.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
-        info.offset = root_signature->viewport_size_offset;
-        info.data.address = size;
-        info.data.size = sizeof(size);
+        info.offset = root_signature->viewport_offset;
+        info.data.address = values;
+        info.data.size = sizeof(values);
         VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &info));
     }
     else
     {
         VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer, root_signature->graphics.vk_pipeline_layout,
-                VK_SHADER_STAGE_GEOMETRY_BIT, root_signature->viewport_size_offset, sizeof(size), size));
+                VK_SHADER_STAGE_GEOMETRY_BIT, root_signature->viewport_offset, sizeof(values), values));
     }
 
-    list->graphics_bindings.dirty_flags &= ~VKD3D_PIPELINE_DIRTY_VIEWPORT_SIZE;
+    list->graphics_bindings.dirty_flags &= ~VKD3D_PIPELINE_DIRTY_VIEWPORT_PUSH;
 }
 
 static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *list)
@@ -8612,8 +8616,8 @@ static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *l
             VK_CALL(vkCmdSetViewportWithCount(list->cmd.vk_command_buffer,
                     dyn_state->viewport_count, dyn_state->viewports));
 
-            if (d3d12_command_list_pushes_viewport_size(list))
-                d3d12_command_list_push_viewport_size(list);
+            if (d3d12_command_list_pushes_viewport(list))
+                d3d12_command_list_push_viewport(list);
         }
 
         if (dyn_state->dirty_flags & VKD3D_DYNAMIC_STATE_SCISSOR)

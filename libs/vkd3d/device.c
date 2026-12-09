@@ -1031,9 +1031,22 @@ bool d3d12_device_dilates_coverage(struct d3d12_device *device)
             device->device_info.features2.features.geometryShader;
 }
 
-bool d3d12_device_pushes_viewport_size(struct d3d12_device *device)
+/* A forced sample count the device cannot rasterize without attachments is rasterized at one sample, and the pixel
+ * shader computes the pattern's coverage from the triangle a geometry stage places in Direct3D's fixed point from
+ * the viewport, whose edge functions take 64 bits. */
+bool d3d12_device_computes_coverage_in_geometry(struct d3d12_device *device)
 {
-    return d3d12_device_emulates_line_coverage(device) || d3d12_device_dilates_coverage(device);
+    const VkSampleCountFlags forced = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT |
+            VK_SAMPLE_COUNT_8_BIT | VK_SAMPLE_COUNT_16_BIT;
+
+    return (device->device_info.properties2.properties.limits.framebufferNoAttachmentsSampleCounts & forced) != forced &&
+            device->device_info.features2.features.geometryShader &&
+            device->device_info.features2.features.shaderInt64;
+}
+
+bool d3d12_device_pushes_viewport(struct d3d12_device *device)
+{
+    return d3d12_device_emulates_line_coverage(device) || d3d12_device_computes_coverage_in_geometry(device);
 }
 
 /* Line coverage emulation, the computed coverage of forced sample counts and the rasterized stream swap rewrite
@@ -1045,6 +1058,7 @@ static uint64_t d3d12_device_hash_spirv_rewrites(struct d3d12_device *device, ui
 
     key = hash_fnv1_iterate_u32(key, device->device_info.line_rasterization_features.smoothLines);
     key = hash_fnv1_iterate_u32(key, device->device_info.features2.features.geometryShader);
+    key = hash_fnv1_iterate_u32(key, device->device_info.features2.features.shaderInt64);
     key = hash_fnv1_iterate_u32(key, device->device_info.barycentric_features_khr.fragmentShaderBarycentric);
     key = hash_fnv1_iterate_u32(key, device->vk_info.EXT_conservative_rasterization);
     key = hash_fnv1_iterate_u32(key, device->vk_info.rasterization_stream);
