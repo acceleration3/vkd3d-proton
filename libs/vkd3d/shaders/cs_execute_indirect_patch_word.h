@@ -6,10 +6,14 @@
 // The word the patch pass writes for a token. With a translation table, an address or size the application
 // wrote is translated; an address that maps nowhere, and a root descriptor of 0 with or without a table, bind
 // the device's null range, which reads zeros and drops writes, so the GPU never reads address 0 or memory the
-// application does not own.
+// application does not own. Tokens 23 and 24 write the address of a word of the sequence's own stream record,
+// stream_word_va, and read nothing the application wrote.
 uint patch_word(uint token, SrcBuffer src, uint src_offset, Translation table,
-		uint64_t null_read_va, uint64_t null_write_va)
+		uint64_t null_read_va, uint64_t null_write_va, uint64_t stream_word_va)
 {
+	if (token == 23u || token == 24u)
+		return token == 23u ? uint(stream_word_va & 0xfffffffful) : uint(stream_word_va >> 32);
+
 	uint src_value = src.values[src_offset];
 	bool root_read = token == 9u || token == 10u;
 	bool root_write = token == 21u || token == 22u;

@@ -79,9 +79,10 @@ void main()
     {
         uint src_offset = src_stride * draw_id + cmd.src_offset;
         uint dst_offset = dst_stride * draw_id + cmd.dst_offset;
+        uint64_t stream_word_va = uint64_t(dst_buffer_va) + 4ul * uint64_t(dst_stride * draw_id + cmd.src_offset);
 
         uint src_value = patch_word(cmd.type, src_buffer_va, src_offset, translation_va,
-                commands_va.null_read_va, commands_va.null_write_va);
+                commands_va.null_read_va, commands_va.null_write_va, stream_word_va);
 
         if (debug_tag != 0u)
             DEBUG_CHANNEL_MSG(cmd.type, dst_offset, src_offset, src_value);

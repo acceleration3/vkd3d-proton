@@ -1417,6 +1417,12 @@ BOOL WINAPI DLLEXPORT vkd3d_proton_uses_descriptor_heap(ID3D12Device *device)
     return vkd3d_uses_descriptor_heap(device);
 }
 
+UINT WINAPI DLLEXPORT vkd3d_proton_get_indirect_root_cbv_masks(ID3D12PipelineState *state, UINT64 *masks,
+        UINT capacity)
+{
+    return vkd3d_get_indirect_root_cbv_masks(state, masks, capacity);
+}
+
 HRESULT WINAPI DLLEXPORT vkd3d_proton_create_exported_heap(ID3D12Device *device, const D3D12_HEAP_DESC *desc,
         int *fd, REFIID iid, void **heap)
 {

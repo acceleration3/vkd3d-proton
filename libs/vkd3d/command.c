@@ -7564,6 +7564,8 @@ static bool d3d12_command_list_update_rendering_info(struct d3d12_command_list *
 static bool d3d12_command_list_update_compute_pipeline(struct d3d12_command_list *list)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    uint32_t dynamic_state_flags;
+    VkPipeline vk_pipeline;
 
     if (list->current_pipeline != VK_NULL_HANDLE)
         return true;
@@ -7574,14 +7576,19 @@ static bool d3d12_command_list_update_compute_pipeline(struct d3d12_command_list
         return false;
     }
 
-    if (list->command_buffer_pipeline != list->state->compute.vk_pipeline)
+    vk_pipeline = list->state->compute.vk_pipeline;
+    if (list->indirect_root_cbv_mask && !(vk_pipeline = d3d12_pipeline_state_get_indirect_root_cbv_pipeline(
+            list->state, list->indirect_root_cbv_mask, NULL, NULL, &dynamic_state_flags)))
+        return false;
+
+    if (list->command_buffer_pipeline != vk_pipeline)
     {
         VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer,
                 vk_bind_point_from_pipeline_type(list->state->pipeline_type),
-                list->state->compute.vk_pipeline));
-        list->command_buffer_pipeline = list->state->compute.vk_pipeline;
+                vk_pipeline));
+        list->command_buffer_pipeline = vk_pipeline;
     }
-    list->current_pipeline = list->state->compute.vk_pipeline;
+    list->current_pipeline = vk_pipeline;
     list->dynamic_state.active_flags = 0;
 
     return true;
@@ -7751,8 +7758,14 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
         return false;
     }
 
+    if (list->indirect_root_cbv_mask)
+    {
+        if (!(vk_pipeline = d3d12_pipeline_state_get_indirect_root_cbv_pipeline(list->state,
+                list->indirect_root_cbv_mask, &list->dynamic_state, list->dsv.format, &new_active_flags)))
+            return false;
+    }
     /* Try to grab the pipeline we compiled ahead of time. If we cannot do so, fall back. */
-    if (!(vk_pipeline = d3d12_pipeline_state_get_pipeline(list->state,
+    else if (!(vk_pipeline = d3d12_pipeline_state_get_pipeline(list->state,
             &list->dynamic_state, list->dsv.format, &new_active_flags)))
     {
         if (!(vk_pipeline = d3d12_pipeline_state_get_or_create_pipeline(list->state,
@@ -18590,6 +18603,14 @@ static HRESULT d3d12_command_signature_allocate_preprocess_memory_for_list(
         uint32_t max_command_count,
         struct vkd3d_scratch_allocation *allocation, VkDeviceSize *size);
 
+/* The patch pass's template: the device's null ranges, then one command per patched word. The null
+ * ranges live here because the pass's push constants are full. */
+struct vkd3d_patch_template_header
+{
+    VkDeviceAddress null_read_va;
+    VkDeviceAddress null_write_va;
+};
+
 enum vkd3d_dgc_mode
 {
     /* When ExecuteIndirect is being called directly by application. */
@@ -18624,7 +18645,31 @@ static bool d3d12_command_signature_sets_root_descriptors(const struct d3d12_com
     return false;
 }
 
-static void d3d12_command_list_execute_indirect_state_template_dgc(
+/* Until a sequence points them at its own copy of the address, the root CBVs a signature sets read the device's
+ * null range, whose address the patch template's header holds: the pipeline reads them through a pointer, and the
+ * address the list pushed for them is no pointer. */
+static void d3d12_command_list_point_indirect_root_cbvs_at_null_range(struct d3d12_command_list *list,
+        const struct d3d12_command_signature *signature)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    uint64_t mask = signature->state_template.dgc.root_cbv_mask;
+    VkDeviceAddress null_range_va;
+    VkPushDataInfoEXT push;
+
+    null_range_va = signature->state_template.dgc.buffer_va + offsetof(struct vkd3d_patch_template_header, null_read_va);
+    memset(&push, 0, sizeof(push));
+    push.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
+    push.data.address = &null_range_va;
+    push.data.size = sizeof(null_range_va);
+
+    while (mask)
+    {
+        push.offset = vkd3d_bitmask_iter64(&mask) * sizeof(VkDeviceAddress);
+        VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &push));
+    }
+}
+
+static void d3d12_command_list_generate_indirect_commands(
         struct d3d12_command_list *list, struct d3d12_command_signature *signature,
         uint32_t max_command_count,
         struct d3d12_resource *arg_buffer, UINT64 arg_buffer_offset,
@@ -18761,6 +18806,12 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
 
     if (dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL)
         d3d12_command_list_flush_dgc_batch(list);
+
+    /* Every pipeline chosen from here on reads the root CBVs the signature sets through the sequences' copies of
+     * their addresses. */
+    list->indirect_root_cbv_mask = signature->state_template.dgc.root_cbv_mask;
+    if (list->indirect_root_cbv_mask)
+        d3d12_command_list_invalidate_current_pipeline(list, false);
 
     /* To build device generated commands, we need to know the pipeline we're going to render with. */
     if (signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
@@ -19034,6 +19085,9 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
         else
             tag = "EI (gfx, direct count)";
     }
+    if (signature->state_template.dgc.root_cbv_mask)
+        d3d12_command_list_point_indirect_root_cbvs_at_null_range(list, signature);
+
     d3d12_command_list_debug_mark_begin_region(list, tag);
 
     VK_CALL(vkCmdExecuteGeneratedCommandsEXT(list->cmd.vk_command_buffer,
@@ -19054,6 +19108,26 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
         /* Rearm the conditional rendering. */
         list->predication.enabled_on_command_buffer = old_predication_enabled_on_command_buffer;
         d3d12_command_list_update_conditional_rendering_state(list, false);
+    }
+}
+
+static void d3d12_command_list_execute_indirect_state_template_dgc(
+        struct d3d12_command_list *list, struct d3d12_command_signature *signature,
+        uint32_t max_command_count,
+        struct d3d12_resource *arg_buffer, UINT64 arg_buffer_offset,
+        struct d3d12_resource *count_buffer, UINT64 count_buffer_offset,
+        enum vkd3d_dgc_mode dgc_mode, VkDeviceAddress preprocess_va, VkDeviceSize preprocess_size)
+{
+    d3d12_command_list_generate_indirect_commands(list, signature, max_command_count,
+            arg_buffer, arg_buffer_offset, count_buffer, count_buffer_offset,
+            dgc_mode, preprocess_va, preprocess_size);
+
+    /* Draws and dispatches after it read root CBVs from the push data again, whether or not the call got as far
+     * as executing. */
+    if (list->indirect_root_cbv_mask)
+    {
+        list->indirect_root_cbv_mask = 0;
+        d3d12_command_list_invalidate_current_pipeline(list, false);
     }
 }
 
@@ -27778,14 +27852,6 @@ struct vkd3d_patch_command
     uint32_t dst_offset;
 };
 
-/* The patch pass's template: the device's null ranges, then one command per patched word. The null
- * ranges live here because the pass's push constants are full. */
-struct vkd3d_patch_template_header
-{
-    VkDeviceAddress null_read_va;
-    VkDeviceAddress null_write_va;
-};
-
 static HRESULT d3d12_command_signature_init_patch_commands_buffer(struct d3d12_command_signature *signature,
         struct d3d12_device *device,
         const struct vkd3d_patch_command *commands, size_t command_count)
@@ -27902,10 +27968,11 @@ static HRESULT d3d12_command_signature_allocate_stream_memory_for_list(
         uint32_t max_command_count,
         struct vkd3d_scratch_allocation *allocation)
 {
+    /* The copies of root CBV addresses in each record are read as 64-bit values. */
     if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
             VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE,
             max_command_count * signature->state_template.dgc.stride,
-            sizeof(uint32_t),
+            signature->state_template.dgc.root_cbv_mask ? sizeof(VkDeviceAddress) : sizeof(uint32_t),
             ~0u, allocation))
         return E_OUTOFMEMORY;
 
@@ -27970,6 +28037,7 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
 {
     VkIndirectCommandsVertexBufferTokenEXT vb_tokens[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
     VkIndirectCommandsPushConstantTokenEXT pc_tokens[D3D12_MAX_ROOT_COST];
+    struct vkd3d_patch_command root_cbvs[D3D12_MAX_ROOT_COST];
     const enum vkd3d_patch_command_token *generic_u32_copy_types;
     const struct vkd3d_shader_root_parameter *root_parameter;
     const struct d3d12_bind_point_layout *bind_point_layout;
@@ -27986,6 +28054,7 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
     size_t patch_commands_size = 0;
     uint32_t root_parameter_index;
     uint32_t src_word_offset = 0;
+    uint32_t root_cbv_count = 0;
     uint32_t stream_stride = 0;
     size_t vb_token_count = 0;
     size_t pc_token_count = 0;
@@ -28046,6 +28115,12 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
     {
         VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_UAV_VA_LO,
         VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_UAV_VA_HI,
+    };
+
+    static const enum vkd3d_patch_command_token stream_va_types[] =
+    {
+        VKD3D_PATCH_COMMAND_TOKEN_STREAM_VA_LO,
+        VKD3D_PATCH_COMMAND_TOKEN_STREAM_VA_HI,
     };
 
     bind_point_layout = d3d12_root_signature_get_layout(root_signature, signature->pipeline_type);
@@ -28148,6 +28223,22 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
                 token.offset = stream_stride;
                 stream_stride += pc_token->updateRange.size;
                 dst_word_offset = token.offset / sizeof(uint32_t);
+
+                if (argument_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW &&
+                        d3d12_device_use_descriptor_heap(device))
+                {
+                    /* The push data names the sequence's copy of the address, written after the tokens; see
+                     * vkd3d_pipeline_key.indirect_root_cbv_mask. */
+                    assert(root_cbv_count < ARRAY_SIZE(root_cbvs));
+                    root_cbvs[root_cbv_count].src_offset = src_word_offset;
+                    root_cbvs[root_cbv_count].dst_offset = dst_word_offset;
+                    root_cbv_count++;
+                    src_word_offset += sizeof(VkDeviceAddress) / sizeof(uint32_t);
+                    signature->state_template.dgc.root_cbv_mask |=
+                            1ull << root_parameter->descriptor.raw_va_root_descriptor_index;
+                    generic_u32_copy_count = 0;
+                    break;
+                }
 
                 /* Simply patch by copying U32s. Need to handle unaligned U32s since everything is tightly packed.
                  * The patch pass binds the null range for a root descriptor argument of 0, as for a direct one. */
@@ -28274,6 +28365,30 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
 
         /* Required alignment is scalar alignment rules, i.e. maximum individual alignment requirement. */
         required_stride_alignment = max(required_stride_alignment, required_alignment);
+    }
+
+    if (root_cbv_count)
+    {
+        /* Each sequence keeps the translated address of each root CBV it sets after its tokens, where its push data
+         * points. A 0 or unplaced address becomes the null range as for any root descriptor. */
+        stream_stride = align(stream_stride, sizeof(VkDeviceAddress));
+        vkd3d_array_reserve((void**)&patch_commands, &patch_commands_size,
+                patch_commands_count + 2 * ARRAY_SIZE(va_types) * root_cbv_count, sizeof(*patch_commands));
+
+        for (i = 0; i < root_cbv_count; i++, stream_stride += sizeof(VkDeviceAddress))
+        {
+            for (j = 0; j < ARRAY_SIZE(va_types); j++, patch_commands_count += 2)
+            {
+                patch_commands[patch_commands_count].token = va_types[j];
+                patch_commands[patch_commands_count].src_offset = root_cbvs[i].src_offset + j;
+                patch_commands[patch_commands_count].dst_offset = stream_stride / sizeof(uint32_t) + j;
+                patch_commands[patch_commands_count + 1].token = stream_va_types[j];
+                patch_commands[patch_commands_count + 1].src_offset = stream_stride / sizeof(uint32_t);
+                patch_commands[patch_commands_count + 1].dst_offset = root_cbvs[i].dst_offset + j;
+            }
+        }
+
+        required_stride_alignment = max(required_stride_alignment, sizeof(VkDeviceAddress));
     }
 
     stream_stride = max(stream_stride, desc->ByteStride);

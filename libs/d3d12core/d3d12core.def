@@ -14,4 +14,5 @@ EXPORTS
     vkd3d_proton_get_root_descriptor_vas
     vkd3d_proton_get_null_root_descriptor_vas
     vkd3d_proton_uses_descriptor_heap
+    vkd3d_proton_get_indirect_root_cbv_masks
     D3D12SDKVersion DATA PRIVATE

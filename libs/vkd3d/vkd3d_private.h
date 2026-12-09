@@ -2462,6 +2462,11 @@ struct d3d12_compute_pipeline_state
     struct vkd3d_shader_code_debug code_debug;
     VkShaderModuleIdentifierEXT identifier;
     VkPipelineShaderStageModuleIdentifierCreateInfoEXT identifier_create_info;
+
+    /* Pipelines that read the root CBVs ExecuteIndirect sets per sequence indirectly, keyed by
+     * vkd3d_pipeline_key.indirect_root_cbv_mask, and the DXBC they are compiled from when the PSO keeps no SPIR-V. */
+    struct list indirect_root_cbv_pipelines;
+    D3D12_SHADER_BYTECODE bytecode;
 };
 
 /* To be able to load a pipeline from cache, this information must match exactly,
@@ -2601,6 +2606,12 @@ struct vkd3d_pipeline_key
 
     bool dynamic_topology;
     uint32_t indirect_state;
+
+    /* Root CBVs, by raw VA root descriptor index, that ExecuteIndirect sets per sequence through device generated
+     * commands. The shader reads each of their addresses from memory the push data points at instead of from the
+     * push data itself: a driver may ignore the push data token that rewrites the address of a uniform buffer it
+     * reads straight from push data. */
+    uint64_t indirect_root_cbv_mask;
 };
 
 bool d3d12_pipeline_state_has_replaced_shaders(struct d3d12_pipeline_state *state);
@@ -2613,6 +2624,9 @@ VkPipeline d3d12_pipeline_state_get_pipeline(struct d3d12_pipeline_state *state,
         const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
         uint32_t *dynamic_state_flags);
 VkPipeline d3d12_pipeline_state_get_indirect_state_pipeline(struct d3d12_pipeline_state *state, uint32_t mode,
+        const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
+        uint32_t *dynamic_state_flags);
+VkPipeline d3d12_pipeline_state_get_indirect_root_cbv_pipeline(struct d3d12_pipeline_state *state, uint64_t mask,
         const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
         uint32_t *dynamic_state_flags);
 VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_state *state,
@@ -3582,6 +3596,10 @@ struct d3d12_command_list
      * possible calls to vkCmdBindPipeline and avoids invalidating dynamic state. */
     VkPipeline command_buffer_pipeline;
 
+    /* While device generated commands that set root CBVs are recorded, the pipeline chosen for the list's state is
+     * the variant with this vkd3d_pipeline_key.indirect_root_cbv_mask. */
+    uint64_t indirect_root_cbv_mask;
+
     struct vkd3d_rendering_info rendering_info;
     struct vkd3d_dynamic_state dynamic_state;
     struct vkd3d_pipeline_bindings graphics_bindings;
@@ -4101,6 +4119,9 @@ enum vkd3d_patch_command_token
     VKD3D_PATCH_COMMAND_TOKEN_COPY_MESH_TASKS_Z = 20,
     VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_UAV_VA_LO = 21,
     VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_UAV_VA_HI = 22,
+    /* The address of a word of the sequence's own stream record, the word given as src_offset. */
+    VKD3D_PATCH_COMMAND_TOKEN_STREAM_VA_LO = 23,
+    VKD3D_PATCH_COMMAND_TOKEN_STREAM_VA_HI = 24,
     VKD3D_PATCH_COMMAND_INT_MAX = 0x7fffffff
 };
 
@@ -4125,6 +4146,9 @@ struct d3d12_command_signature
             VkIndirectCommandsLayoutEXT layout_preprocess;
             uint32_t stride;
             struct vkd3d_execute_indirect_info pipeline;
+            /* Root CBVs, by raw VA root descriptor index, each sequence sets through a copy of the address in its
+             * own stream record. */
+            uint64_t root_cbv_mask;
         } dgc;
         struct
         {

@@ -2872,6 +2872,23 @@ static void d3d12_pipeline_state_destroy_graphics(struct d3d12_pipeline_state *s
     VK_CALL(vkDestroyPipeline(device->vk_device, graphics->library, NULL));
 }
 
+static void d3d12_pipeline_state_destroy_compute(struct d3d12_pipeline_state *state,
+        struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_compiled_pipeline *current, *e;
+
+    LIST_FOR_EACH_ENTRY_SAFE(current, e, &state->compute.indirect_root_cbv_pipelines,
+            struct vkd3d_compiled_pipeline, entry)
+    {
+        VK_CALL(vkDestroyPipeline(device->vk_device, current->vk_pipeline, NULL));
+        vkd3d_free(current);
+    }
+
+    VK_CALL(vkDestroyPipeline(device->vk_device, state->compute.vk_pipeline, NULL));
+    vkd3d_free((void *)state->compute.bytecode.pShaderBytecode);
+}
+
 static void d3d12_pipeline_state_set_name(struct d3d12_pipeline_state *state, const char *name)
 {
     if (d3d12_pipeline_state_is_compute(state))
@@ -2967,7 +2984,7 @@ void d3d12_pipeline_state_dec_ref(struct d3d12_pipeline_state *state)
         if (d3d12_pipeline_state_is_graphics(state))
             d3d12_pipeline_state_destroy_graphics(state, device);
         else if (d3d12_pipeline_state_is_compute(state))
-            VK_CALL(vkDestroyPipeline(device->vk_device, state->compute.vk_pipeline, NULL));
+            d3d12_pipeline_state_destroy_compute(state, device);
 
         VK_CALL(vkDestroyPipelineCache(device->vk_device, state->vk_pso_cache, NULL));
 
@@ -3239,6 +3256,82 @@ static void d3d12_pipeline_state_init_compile_arguments(struct d3d12_pipeline_st
         compile_arguments->multiview.enable = state->graphics.multiview.view_mask != 0;
         /* Pass down concrete values via spec-constants later. */
     }
+}
+
+/* Whether ExecuteIndirect may set a root CBV the PSO reads, which on the descriptor heap path needs a pipeline variant
+ * built from the PSO's code; see vkd3d_pipeline_key.indirect_root_cbv_mask. */
+static bool d3d12_pipeline_state_takes_indirect_root_cbvs(const struct d3d12_pipeline_state *state)
+{
+    const struct d3d12_root_signature *root_signature = state->root_signature;
+    unsigned int i;
+
+    if (!root_signature || !d3d12_device_use_descriptor_heap(root_signature->device))
+        return false;
+
+    for (i = 0; i < root_signature->parameter_count; i++)
+    {
+        if (root_signature->parameters[i].parameter_type == D3D12_ROOT_PARAMETER_TYPE_CBV &&
+                (root_signature->root_descriptor_raw_va_mask & (1ull << i)))
+            return true;
+    }
+
+    return false;
+}
+
+/* The root signature's descriptor mappings with each root descriptor in mask, by raw VA root descriptor index, read
+ * from the address the push data points at instead of from the push data. */
+static VkDescriptorSetAndBindingMappingEXT *d3d12_root_signature_create_indirect_root_cbv_mappings(
+        const struct d3d12_root_signature *root_signature, uint64_t mask,
+        VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping_info)
+{
+    VkDescriptorSetAndBindingMappingEXT *mappings;
+    uint32_t index;
+    size_t i;
+
+    if (!(mappings = vkd3d_calloc(max(root_signature->heap.mappings_count, 1), sizeof(*mappings))))
+        return NULL;
+    memcpy(mappings, root_signature->heap.mappings, root_signature->heap.mappings_count * sizeof(*mappings));
+
+    for (i = 0; i < root_signature->heap.mappings_count; i++)
+    {
+        if (mappings[i].source != VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT)
+            continue;
+        index = mappings[i].sourceData.pushAddressOffset / sizeof(VkDeviceAddress);
+        if (index >= 64 || !(mask & (1ull << index)))
+            continue;
+        mappings[i].source = VK_DESCRIPTOR_MAPPING_SOURCE_INDIRECT_ADDRESS_EXT;
+        mappings[i].sourceData.indirectAddress.pushOffset = index * sizeof(VkDeviceAddress);
+        mappings[i].sourceData.indirectAddress.addressOffset = 0;
+    }
+
+    *mapping_info = root_signature->heap.mapping_info;
+    mapping_info->pMappings = mappings;
+    return mappings;
+}
+
+/* Points a stage that names a shader module at other descriptor mappings. The state's own chain is left as it is:
+ * its subgroup size request is copied, and its module identifier, which only a stage without a module may carry, is
+ * dropped. */
+static void vkd3d_shader_stage_take_mappings(VkPipelineShaderStageCreateInfo *stage,
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *subgroup_size,
+        const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping_info)
+{
+    const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *requested = NULL;
+    const VkBaseInStructure *chain;
+
+    for (chain = stage->pNext; chain; chain = chain->pNext)
+    {
+        if (chain->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO)
+            requested = (const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *)chain;
+    }
+
+    stage->pNext = mapping_info;
+    if (!requested)
+        return;
+
+    *subgroup_size = *requested;
+    subgroup_size->pNext = NULL;
+    vk_prepend_struct(stage, subgroup_size);
 }
 
 static HRESULT vkd3d_setup_shader_stage(struct d3d12_pipeline_state *state, struct d3d12_device *device,
@@ -3746,6 +3839,7 @@ static HRESULT d3d12_pipeline_state_init_compute(struct d3d12_pipeline_state *st
     HRESULT hr;
 
     state->pipeline_type = VKD3D_PIPELINE_TYPE_COMPUTE;
+    list_init(&state->compute.indirect_root_cbv_pipelines);
     d3d12_pipeline_state_init_shader_interface(state, device,
             VK_SHADER_STAGE_COMPUTE_BIT, &shader_interface);
     shader_interface.flags |= vkd3d_descriptor_debug_get_shader_interface_flags(
@@ -3763,9 +3857,23 @@ static HRESULT d3d12_pipeline_state_init_compute(struct d3d12_pipeline_state *st
         return hr;
     }
 
+    /* A pipeline created from a module identifier leaves no SPIR-V to build the variant reading root CBVs
+     * indirectly from. */
+    if (!state->compute.code.size && d3d12_pipeline_state_takes_indirect_root_cbvs(state))
+    {
+        if (!(state->compute.bytecode.pShaderBytecode = vkd3d_malloc(desc->cs.BytecodeLength)))
+        {
+            VK_CALL(vkDestroyPipeline(device->vk_device, state->compute.vk_pipeline, NULL));
+            return E_OUTOFMEMORY;
+        }
+        memcpy((void *)state->compute.bytecode.pShaderBytecode, desc->cs.pShaderBytecode, desc->cs.BytecodeLength);
+        state->compute.bytecode.BytecodeLength = desc->cs.BytecodeLength;
+    }
+
     if (FAILED(hr = vkd3d_private_store_init(&state->private_store)))
     {
         VK_CALL(vkDestroyPipeline(device->vk_device, state->compute.vk_pipeline, NULL));
+        vkd3d_free((void *)state->compute.bytecode.pShaderBytecode);
         return hr;
     }
 
@@ -6522,7 +6630,8 @@ static HRESULT d3d12_pipeline_state_finish_graphics(struct d3d12_pipeline_state 
 
     if (!state->pso_is_fully_dynamic ||
             (state->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS &&
-             !state->device->device_info.device_generated_commands_features.deviceGeneratedCommands))
+             !state->device->device_info.device_generated_commands_features.deviceGeneratedCommands) ||
+            d3d12_pipeline_state_takes_indirect_root_cbvs(state))
     {
         /* If we got here successfully without SPIR-V code,
          * it means we'll need to defer compilation from DXBC -> SPIR-V.
@@ -6816,6 +6925,8 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
      * need to actually create fallback pipelines. This avoids unnecessary memory bloat. */
     if (!(object->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS &&
             !device->device_info.device_generated_commands_features.deviceGeneratedCommands) &&
+            /* The variant reading root CBVs indirectly is built from the SPIR-V. */
+            !d3d12_pipeline_state_takes_indirect_root_cbvs(object) &&
             (desc_cached_pso->blob.CachedBlobSizeInBytes ||
             (device->disk_cache.library && (device->disk_cache.library->flags & VKD3D_PIPELINE_LIBRARY_FLAG_SHADER_IDENTIFIER)) ||
             VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_NO_SERIALIZE_SPIRV)))
@@ -6857,15 +6968,22 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
     return S_OK;
 }
 
+/* A graphics PSO keeps every keyed variant here, a compute PSO those that read root CBVs indirectly. */
+static struct list *d3d12_pipeline_state_compiled_pipelines(struct d3d12_pipeline_state *state)
+{
+    return d3d12_pipeline_state_is_compute(state) ?
+            &state->compute.indirect_root_cbv_pipelines : &state->graphics.compiled_fallback_pipelines;
+}
+
 static VkPipeline d3d12_pipeline_state_find_compiled_pipeline(struct d3d12_pipeline_state *state,
         const struct vkd3d_pipeline_key *key, uint32_t *dynamic_state_flags)
 {
-    const struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
+    struct list *compiled_pipelines = d3d12_pipeline_state_compiled_pipelines(state);
     struct vkd3d_compiled_pipeline *current;
     VkPipeline vk_pipeline = VK_NULL_HANDLE;
 
     rwlock_lock_read(&state->lock);
-    LIST_FOR_EACH_ENTRY(current, &graphics->compiled_fallback_pipelines, struct vkd3d_compiled_pipeline, entry)
+    LIST_FOR_EACH_ENTRY(current, compiled_pipelines, struct vkd3d_compiled_pipeline, entry)
     {
         if (!memcmp(&current->key, key, sizeof(*key)))
         {
@@ -6882,7 +7000,7 @@ static VkPipeline d3d12_pipeline_state_find_compiled_pipeline(struct d3d12_pipel
 static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_state *state,
         const struct vkd3d_pipeline_key *key, VkPipeline vk_pipeline, uint32_t dynamic_state_flags)
 {
-    struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
+    struct list *compiled_pipelines = d3d12_pipeline_state_compiled_pipelines(state);
     struct vkd3d_compiled_pipeline *compiled_pipeline, *current;
 
     if (!(compiled_pipeline = vkd3d_malloc(sizeof(*compiled_pipeline))))
@@ -6894,7 +7012,7 @@ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_sta
 
     rwlock_lock_write(&state->lock);
 
-    LIST_FOR_EACH_ENTRY(current, &graphics->compiled_fallback_pipelines, struct vkd3d_compiled_pipeline, entry)
+    LIST_FOR_EACH_ENTRY(current, compiled_pipelines, struct vkd3d_compiled_pipeline, entry)
     {
         if (!memcmp(&current->key, key, sizeof(*key)))
         {
@@ -6905,7 +7023,7 @@ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_sta
     }
 
     if (compiled_pipeline)
-        list_add_tail(&graphics->compiled_fallback_pipelines, &compiled_pipeline->entry);
+        list_add_tail(compiled_pipelines, &compiled_pipeline->entry);
 
     rwlock_unlock_write(&state->lock);
     return compiled_pipeline;
@@ -7119,6 +7237,9 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
     VkGraphicsPipelineCreateInfo pipeline_desc;
     VkPipelineViewportStateCreateInfo vp_desc;
     VkPipelineCreateFlags2CreateInfo flags2;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_sizes[VKD3D_MAX_SHADER_STAGES];
+    VkShaderDescriptorSetAndBindingMappingInfoEXT indirect_root_cbv_mapping_info;
+    VkDescriptorSetAndBindingMappingEXT *indirect_root_cbv_mappings = NULL;
     VkPipelineCreationFeedbackEXT feedback;
     uint32_t stages_module_dup_mask = 0;
     VkPipeline vk_pipeline;
@@ -7129,7 +7250,17 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
     *dynamic_state_flags = d3d12_graphics_pipeline_state_init_dynamic_state(state, &dynamic_create_info,
             dynamic_state_buffer, key);
 
-    if (!library_flags && graphics->library && !(key && key->indirect_state))
+    if (key && key->indirect_root_cbv_mask)
+    {
+        /* The variant's stages name modules: a module identifier stands for the PSO's own mappings. */
+        if (FAILED(vkd3d_late_compile_shader_stages(state)) ||
+                !(indirect_root_cbv_mappings = d3d12_root_signature_create_indirect_root_cbv_mappings(
+                state->root_signature, key->indirect_root_cbv_mask, &indirect_root_cbv_mapping_info)))
+            return VK_NULL_HANDLE;
+    }
+
+    /* A linked variant takes the libraries' stages as they are. */
+    if (!library_flags && graphics->library && !(key && (key->indirect_state || key->indirect_root_cbv_mask)))
     {
         if (d3d12_pipeline_state_link_pipeline_variant(state, key, dsv_format,
                 vk_cache, *dynamic_state_flags, &vk_pipeline) == VK_SUCCESS)
@@ -7267,6 +7398,20 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
                 /* Remember to free this module. */
                 stages_module_dup_mask |= 1u << i;
             }
+
+            if (key->indirect_root_cbv_mask)
+            {
+                if (stages[i].module == VK_NULL_HANDLE)
+                {
+                    ERR("No code left to read root CBVs indirectly from.\n");
+                    rwlock_unlock_read(&state->lock);
+                    vk_pipeline = VK_NULL_HANDLE;
+                    goto err;
+                }
+
+                vkd3d_shader_stage_take_mappings(&stages[i], &subgroup_sizes[i], &indirect_root_cbv_mapping_info);
+                pipeline_desc.pStages = stages;
+            }
         }
 
         rwlock_unlock_read(&state->lock);
@@ -7389,6 +7534,7 @@ err:
         VK_CALL(vkDestroyShaderModule(device->vk_device, stages[i].module, NULL));
     }
 
+    vkd3d_free(indirect_root_cbv_mappings);
     return vk_pipeline;
 }
 
@@ -7628,12 +7774,40 @@ VkPipeline d3d12_pipeline_state_get_indirect_state_pipeline(struct d3d12_pipelin
     return d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, dynamic_state_flags);
 }
 
+/* The key of the variant drawing with the list's dynamic state. */
+static void d3d12_pipeline_state_init_pipeline_key(struct d3d12_pipeline_state *state,
+        const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
+        struct vkd3d_pipeline_key *pipeline_key)
+{
+    const struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
+
+    memset(pipeline_key, 0, sizeof(*pipeline_key));
+
+    /* Try to keep as much dynamic state as possible so we don't have to rebind state unnecessarily. */
+    if (!(graphics->stage_flags & VK_SHADER_STAGE_MESH_BIT_EXT))
+    {
+        if (graphics->primitive_topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
+            graphics->primitive_topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED)
+            pipeline_key->dynamic_topology = true;
+        else
+            pipeline_key->topology = dyn_state->primitive_topology;
+    }
+
+    pipeline_key->dsv_format = dsv_format ? dsv_format->vk_format : VK_FORMAT_UNDEFINED;
+    pipeline_key->view_mask = graphics->multiview.dynamic_mask ? dyn_state->view_mask : 0;
+
+    if (!(graphics->pipeline_dynamic_states & VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES))
+    {
+        pipeline_key->rasterization_samples = dyn_state->rasterization_samples
+              ? dyn_state->rasterization_samples : graphics->ms_desc.rasterizationSamples;
+    }
+}
+
 VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_state *state,
         const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
         uint32_t *dynamic_state_flags)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
-    struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
     struct d3d12_device *device = state->device;
     struct vkd3d_pipeline_key pipeline_key;
     VkPipeline vk_pipeline;
@@ -7643,26 +7817,7 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
     /* If we have a fully dynamic PSO we have released all references to code, so this code path should never be hit. */
     assert(!state->pso_is_fully_dynamic);
 
-    memset(&pipeline_key, 0, sizeof(pipeline_key));
-
-    /* Try to keep as much dynamic state as possible so we don't have to rebind state unnecessarily. */
-    if (!(graphics->stage_flags & VK_SHADER_STAGE_MESH_BIT_EXT))
-    {
-        if (graphics->primitive_topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
-            graphics->primitive_topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED)
-            pipeline_key.dynamic_topology = true;
-        else
-            pipeline_key.topology = dyn_state->primitive_topology;
-    }
-
-    pipeline_key.dsv_format = dsv_format ? dsv_format->vk_format : VK_FORMAT_UNDEFINED;
-    pipeline_key.view_mask = graphics->multiview.dynamic_mask ? dyn_state->view_mask : 0;
-
-    if (!(graphics->pipeline_dynamic_states & VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES))
-    {
-        pipeline_key.rasterization_samples = dyn_state->rasterization_samples
-              ? dyn_state->rasterization_samples : graphics->ms_desc.rasterizationSamples;
-    }
+    d3d12_pipeline_state_init_pipeline_key(state, dyn_state, dsv_format, &pipeline_key);
 
     if ((vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, dynamic_state_flags)))
     {
@@ -7689,6 +7844,139 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
     if (!vk_pipeline)
         ERR("Could not get the pipeline compiled by other thread from the cache.\n");
     return vk_pipeline;
+}
+
+static VkPipeline d3d12_pipeline_state_create_compute_indirect_root_cbv_pipeline(struct d3d12_pipeline_state *state,
+        uint64_t mask)
+{
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info, subgroup_size;
+    const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
+    VkDescriptorSetAndBindingMappingEXT *mappings = NULL;
+    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping_info;
+    struct d3d12_device *device = state->device;
+    VkComputePipelineCreateInfo pipeline_info;
+    const struct vkd3d_shader_code *spirv;
+    VkPipelineCreateFlags2CreateInfo flags2;
+    struct vkd3d_shader_spec_info spec_info;
+    VkPipeline vk_pipeline = VK_NULL_HANDLE;
+    struct vkd3d_shader_code compiled;
+    VkResult vr;
+
+    memset(&compiled, 0, sizeof(compiled));
+    memset(&pipeline_info, 0, sizeof(pipeline_info));
+    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+
+    spirv = &state->compute.code;
+    if (!spirv->size)
+    {
+        if (!state->compute.bytecode.BytecodeLength || FAILED(vkd3d_compile_shader_stage(state, device,
+                VK_SHADER_STAGE_COMPUTE_BIT, &state->compute.bytecode, &compiled, NULL)))
+        {
+            ERR("No code left to read root CBVs indirectly from.\n");
+            return VK_NULL_HANDLE;
+        }
+        spirv = &compiled;
+    }
+
+    if (!(mappings = d3d12_root_signature_create_indirect_root_cbv_mappings(state->root_signature, mask,
+            &mapping_info)) || FAILED(vkd3d_setup_shader_stage(state, device, &pipeline_info.stage,
+            VK_SHADER_STAGE_COMPUTE_BIT, &required_subgroup_size_info, NULL, spirv)))
+        goto done;
+    vkd3d_shader_stage_take_mappings(&pipeline_info.stage, &subgroup_size, &mapping_info);
+
+    pipeline_info.layout = state->root_signature->compute.vk_pipeline_layout;
+    pipeline_info.basePipelineIndex = -1;
+
+    if ((spirv->meta.flags & VKD3D_SHADER_META_FLAG_REPLACED) && device->debug_ring.active)
+    {
+        vkd3d_shader_debug_ring_init_spec_constant(device, &spec_info, spirv->meta.hash);
+        pipeline_info.stage.pSpecializationInfo = &spec_info.spec_info;
+    }
+
+    memset(&flags2, 0, sizeof(flags2));
+    flags2.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
+    flags2.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+    if (spirv->meta.flags & VKD3D_SHADER_META_FLAG_DISABLE_OPTIMIZATIONS)
+        flags2.flags |= VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT;
+    vk_prepend_struct(&pipeline_info, &flags2);
+
+    if ((vr = VK_CALL(vkCreateComputePipelines(device->vk_device, VK_NULL_HANDLE, 1, &pipeline_info, NULL,
+            &vk_pipeline))) < 0)
+    {
+        ERR("Failed to create the compute pipeline reading root CBVs indirectly, vr %d.\n", vr);
+        vk_pipeline = VK_NULL_HANDLE;
+    }
+
+done:
+    VK_CALL(vkDestroyShaderModule(device->vk_device, pipeline_info.stage.module, NULL));
+    vkd3d_shader_free_shader_code(&compiled);
+    vkd3d_free(mappings);
+    return vk_pipeline;
+}
+
+VkPipeline d3d12_pipeline_state_get_indirect_root_cbv_pipeline(struct d3d12_pipeline_state *state, uint64_t mask,
+        const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
+        uint32_t *dynamic_state_flags)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
+    struct vkd3d_pipeline_key pipeline_key;
+    VkPipeline vk_pipeline;
+
+    if (d3d12_pipeline_state_is_compute(state))
+    {
+        memset(&pipeline_key, 0, sizeof(pipeline_key));
+        *dynamic_state_flags = 0;
+    }
+    else
+        d3d12_pipeline_state_init_pipeline_key(state, dyn_state, dsv_format, &pipeline_key);
+    pipeline_key.indirect_root_cbv_mask = mask;
+
+    if ((vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, dynamic_state_flags)))
+        return vk_pipeline;
+
+    if (d3d12_pipeline_state_is_compute(state))
+        vk_pipeline = d3d12_pipeline_state_create_compute_indirect_root_cbv_pipeline(state, mask);
+    else
+        vk_pipeline = d3d12_pipeline_state_create_pipeline_variant(state,
+                &pipeline_key, dsv_format, VK_NULL_HANDLE, 0, dynamic_state_flags);
+
+    if (!vk_pipeline)
+    {
+        ERR("Failed to create the pipeline reading root CBVs %#"PRIx64" indirectly.\n", mask);
+        return VK_NULL_HANDLE;
+    }
+
+    if (d3d12_pipeline_state_put_pipeline_to_cache(state, &pipeline_key, vk_pipeline, *dynamic_state_flags))
+        return vk_pipeline;
+
+    VK_CALL(vkDestroyPipeline(state->device->vk_device, vk_pipeline, NULL));
+    return d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, dynamic_state_flags);
+}
+
+UINT vkd3d_get_indirect_root_cbv_masks(ID3D12PipelineState *iface, UINT64 *masks, UINT capacity)
+{
+    struct vkd3d_compiled_pipeline *current;
+    struct d3d12_pipeline_state *state;
+    struct list *compiled_pipelines;
+    UINT count = 0;
+
+    if (!iface)
+        return 0;
+    state = impl_from_ID3D12PipelineState(iface);
+    compiled_pipelines = d3d12_pipeline_state_compiled_pipelines(state);
+
+    rwlock_lock_read(&state->lock);
+    LIST_FOR_EACH_ENTRY(current, compiled_pipelines, struct vkd3d_compiled_pipeline, entry)
+    {
+        if (!current->key.indirect_root_cbv_mask)
+            continue;
+        if (count < capacity)
+            masks[count] = current->key.indirect_root_cbv_mask;
+        count++;
+    }
+    rwlock_unlock_read(&state->lock);
+
+    return count;
 }
 
 static uint32_t d3d12_max_descriptor_count_from_heap_type(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE heap_type)
