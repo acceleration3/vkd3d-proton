@@ -18724,6 +18724,7 @@ static void d3d12_command_list_generate_indirect_commands(
             VkDeviceAddress count_va;
             restart_predication = list->predication.enabled_on_command_buffer;
 
+            args.draw_count = max_command_count;
             if (count_buffer)
             {
                 count_va = count_buffer->res.va + count_buffer_offset;
@@ -18733,7 +18734,6 @@ static void d3d12_command_list_generate_indirect_commands(
             {
                 count_va = 0;
                 type = VKD3D_PREDICATE_COMMAND_DRAW_INDIRECT;
-                args.draw_count = max_command_count;
             }
 
             if (restart_predication)
@@ -18771,8 +18771,9 @@ static void d3d12_command_list_generate_indirect_commands(
     }
 
     /* Don't try to batch if we have predication since it's just needless complexity.
-     * Don't do this on tilers since we'll be introducing more technically unnecessary render pass flushes. */
-    if (!list->predication.va && dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL && !list->indirect_va_table &&
+     * Don't do this on tilers since we'll be introducing more technically unnecessary render pass flushes.
+     * A counted call takes the patch pass, which a batched call cannot. */
+    if (!list->predication.va && dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL && !list->indirect_va_table && !count_buffer &&
         !d3d12_command_signature_sets_root_descriptors(signature) &&
         !list->device->workarounds.tiler_suspend_resume &&
         !explicit_preprocess && list->state && list->state->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE)
@@ -18866,10 +18867,12 @@ static void d3d12_command_list_generate_indirect_commands(
         }
     }
 
-    /* A dispatch's group counts go through the patch pass too, which bounds them. */
+    /* A dispatch's group counts go through the patch pass too, which bounds them. So does an application's count:
+     * the device reads at most maxSequenceCount from sequenceCountAddress (VUID-VkGeneratedCommandsInfoEXT-
+     * sequenceCountAddress-11068), where D3D12 runs min(count, MaxCommandCount) commands. */
     if ((signature->state_template.dgc.stride != signature->desc.ByteStride && max_command_count > 1) ||
             patch_args.debug_tag || require_va_translation || d3d12_command_signature_sets_root_descriptors(signature) ||
-            signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
+            signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE || count_buffer)
     {
         require_patch = true;
     }
@@ -19538,6 +19541,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
         {
             case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
             case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+                args.draw_count = max_command_count;
                 if (count_buffer)
                 {
                     type = VKD3D_PREDICATE_COMMAND_DRAW_INDIRECT_COUNT;
@@ -19545,7 +19549,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
                 }
                 else
                 {
-                    args.draw_count = max_command_count;
                     type = VKD3D_PREDICATE_COMMAND_DRAW_INDIRECT;
                     indirect_va = 0;
                 }

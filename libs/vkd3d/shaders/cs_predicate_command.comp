@@ -6,6 +6,9 @@ layout(local_size_x = 1) in;
 
 layout(constant_id = 0) const uint c_arg_count = 0;
 layout(constant_id = 1) const bool c_arg_indirect = false;
+// An indirect count is at most the call's maximum in cmd_args: device generated commands read no more
+// (VUID-VkGeneratedCommandsInfoEXT-sequenceCountAddress-11068).
+layout(constant_id = 2) const bool c_arg_bounded = false;
 
 layout(std430, buffer_reference, buffer_reference_align = 4)
 readonly buffer predicate_t {
@@ -35,6 +38,8 @@ void main() {
 
   for (uint i = 0; i < c_arg_count; i++) {
     uint arg = c_arg_indirect ? src_args.data[i] : cmd_args[i];
+    if (c_arg_bounded)
+      arg = min(arg, cmd_args[i]);
     dst_args.data[i] = do_exec ? arg : 0u;
   }
 }

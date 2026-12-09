@@ -1855,21 +1855,23 @@ static HRESULT vkd3d_predicate_ops_init(struct vkd3d_predicate_ops *meta_predica
     {
         uint32_t arg_count;
         VkBool32 arg_indirect;
+        VkBool32 arg_bounded;
     }
     spec_data[] =
     {
-        { 4, VK_FALSE }, /* VKD3D_PREDICATE_OP_DRAW */
-        { 5, VK_FALSE }, /* VKD3D_PREDICATE_OP_DRAW_INDEXED */
-        { 1, VK_FALSE }, /* VKD3D_PREDICATE_OP_DRAW_INDIRECT */
-        { 1, VK_TRUE  }, /* VKD3D_PREDICATE_OP_DRAW_INDIRECT_COUNT */
-        { 3, VK_FALSE }, /* VKD3D_PREDICATE_OP_DISPATCH */
-        { 3, VK_TRUE  }, /* VKD3D_PREDICATE_OP_DISPATCH_INDIRECT */
+        { 4, VK_FALSE, VK_FALSE }, /* VKD3D_PREDICATE_OP_DRAW */
+        { 5, VK_FALSE, VK_FALSE }, /* VKD3D_PREDICATE_OP_DRAW_INDEXED */
+        { 1, VK_FALSE, VK_FALSE }, /* VKD3D_PREDICATE_OP_DRAW_INDIRECT */
+        { 1, VK_TRUE,  VK_TRUE  }, /* VKD3D_PREDICATE_OP_DRAW_INDIRECT_COUNT, bounded by the call's maximum */
+        { 3, VK_FALSE, VK_FALSE }, /* VKD3D_PREDICATE_OP_DISPATCH */
+        { 3, VK_TRUE,  VK_FALSE }, /* VKD3D_PREDICATE_OP_DISPATCH_INDIRECT */
     };
 
     static const VkSpecializationMapEntry spec_map[] =
     {
         { 0, offsetof(struct spec_data, arg_count), sizeof(uint32_t) },
         { 1, offsetof(struct spec_data, arg_indirect), sizeof(VkBool32) },
+        { 2, offsetof(struct spec_data, arg_bounded), sizeof(VkBool32) },
     };
 
     memset(meta_predicate_ops, 0, sizeof(*meta_predicate_ops));
