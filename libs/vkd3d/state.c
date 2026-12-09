@@ -8294,23 +8294,12 @@ static uint32_t vkd3d_bindless_state_get_bindless_flags(struct d3d12_device *dev
     /* We must use root SRV and UAV due to alignment requirements for 16-bit storage,
      * but root CBV is more lax. */
     flags |= VKD3D_RAW_VA_ROOT_DESCRIPTOR_SRV_UAV;
-    /* CBV's really require push descriptors on NVIDIA and Qualcomm to get maximum performance.
-     * The difference in performance is profound (~15% in some cases).
-     * On ACO, BDA with NonWritable can be promoted directly to scalar loads,
-     * which is great. */
-    if (VKD3D_CONFIG_FLAG_IS_SET(FORCE_RAW_VA_CBV) ||
-            (device_info->properties2.properties.vendorID != VKD3D_VENDOR_ID_NVIDIA &&
-	     device_info->properties2.properties.vendorID != VKD3D_VENDOR_ID_QUALCOMM))
-        flags |= VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV;
-
-    if (device_info->properties2.properties.vendorID == VKD3D_VENDOR_ID_NVIDIA &&
-            !(flags & VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV))
-    {
-        /* On NVIDIA, it's preferable to hoist CBVs to push descriptors if we can.
-         * Hoisting is only safe with push descriptors since we need to consider
-         * robustness as well for STATIC_KEEPING_BUFFER_BOUNDS_CHECKS. */
-        flags |= VKD3D_HOIST_STATIC_TABLE_CBV;
-    }
+    /* Upstream binds root CBVs as push descriptors on NVIDIA and Qualcomm for speed (~15% in some cases) and
+     * forces raw VAs per application where a game updates root CBVs through ExecuteIndirect, since only a
+     * raw VA root descriptor can be written by device generated commands or by the emulated state path.
+     * An embedder runs every guest application under its own name, so no profile can name the game:
+     * root CBVs are raw VAs on every vendor, and a command signature that updates one is made everywhere. */
+    flags |= VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV;
 
     if (device->device_info.device_generated_commands_features.deviceGeneratedCommands)
         INFO("Enabling fast paths for advanced ExecuteIndirect() graphics and compute (EXT_dgc).\n");
