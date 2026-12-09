@@ -2103,6 +2103,7 @@ struct d3d12_root_signature
     uint64_t root_descriptor_push_mask;
 
     uint32_t viewport_offset;
+    VkShaderStageFlags viewport_stages;
 
     D3D12_ROOT_SIGNATURE_FLAGS d3d12_flags;
 

@@ -411,11 +411,21 @@ static HRESULT d3d12_root_signature_create_graphics_layout(struct d3d12_root_sig
     offset = ranges[0].stageFlags ? align(ranges[0].offset + ranges[0].size, sizeof(float[4])) : 0;
     if (d3d12_device_pushes_viewport(device) && offset + sizeof(float[4]) <= limits->maxPushConstantsSize)
     {
-        ranges[count].stageFlags = VK_SHADER_STAGE_GEOMETRY_BIT;
-        ranges[count].offset = offset;
-        ranges[count].size = sizeof(float[4]);
+        /* No two push constant ranges may name the same stage: where the root signature's range reaches the
+         * geometry stage, it grows over the viewport, which is then pushed to every stage the range names. */
+        if (ranges[0].stageFlags & VK_SHADER_STAGE_GEOMETRY_BIT)
+        {
+            ranges[0].size = offset + sizeof(float[4]) - ranges[0].offset;
+        }
+        else
+        {
+            ranges[count].stageFlags = VK_SHADER_STAGE_GEOMETRY_BIT;
+            ranges[count].offset = offset;
+            ranges[count].size = sizeof(float[4]);
+            count++;
+        }
         root_signature->viewport_offset = offset;
-        count++;
+        root_signature->viewport_stages = ranges[count - 1].stageFlags;
     }
 
     return vkd3d_create_pipeline_layout(device, layout->num_set_layouts, root_signature->set_layouts,

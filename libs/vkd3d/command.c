@@ -8588,7 +8588,7 @@ static void d3d12_command_list_push_viewport(struct d3d12_command_list *list)
     else
     {
         VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer, root_signature->graphics.vk_pipeline_layout,
-                VK_SHADER_STAGE_GEOMETRY_BIT, root_signature->viewport_offset, sizeof(values), values));
+                root_signature->viewport_stages, root_signature->viewport_offset, sizeof(values), values));
     }
 
     list->graphics_bindings.dirty_flags &= ~VKD3D_PIPELINE_DIRTY_VIEWPORT_PUSH;
