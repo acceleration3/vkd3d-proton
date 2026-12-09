@@ -18866,8 +18866,10 @@ static void d3d12_command_list_generate_indirect_commands(
         }
     }
 
+    /* A dispatch's group counts go through the patch pass too, which bounds them. */
     if ((signature->state_template.dgc.stride != signature->desc.ByteStride && max_command_count > 1) ||
-            patch_args.debug_tag || require_va_translation || d3d12_command_signature_sets_root_descriptors(signature))
+            patch_args.debug_tag || require_va_translation || d3d12_command_signature_sets_root_descriptors(signature) ||
+            signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
     {
         require_patch = true;
     }
@@ -28105,6 +28107,13 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
         VKD3D_PATCH_COMMAND_TOKEN_COPY_MESH_TASKS_Z,
     };
 
+    static const enum vkd3d_patch_command_token dispatch_types[] =
+    {
+        VKD3D_PATCH_COMMAND_TOKEN_COPY_DISPATCH_X,
+        VKD3D_PATCH_COMMAND_TOKEN_COPY_DISPATCH_Y,
+        VKD3D_PATCH_COMMAND_TOKEN_COPY_DISPATCH_Z,
+    };
+
     static const enum vkd3d_patch_command_token va_types[] =
     {
         VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_VA_LO,
@@ -28333,9 +28342,8 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
                 token.offset = stream_stride;
                 stream_stride += sizeof(VkDispatchIndirectCommand);
                 dst_word_offset = token.offset / sizeof(uint32_t);
-                /* TODO: Rebase on top of debug-ring-indirect. */
-                generic_u32_copy_count = 0;
-                generic_u32_copy_types = NULL;
+                generic_u32_copy_count = sizeof(VkDispatchIndirectCommand) / sizeof(uint32_t);
+                generic_u32_copy_types = dispatch_types;
                 break;
 
             default:

@@ -94,6 +94,9 @@ static const char *vkd3d_patch_command_token_str(enum vkd3d_patch_command_token 
         case VKD3D_PATCH_COMMAND_TOKEN_COPY_ROOT_UAV_VA_HI: return "ROOT UAV VA HI";
         case VKD3D_PATCH_COMMAND_TOKEN_STREAM_VA_LO: return "Stream VA LO";
         case VKD3D_PATCH_COMMAND_TOKEN_STREAM_VA_HI: return "Stream VA HI";
+        case VKD3D_PATCH_COMMAND_TOKEN_COPY_DISPATCH_X: return "Dispatch (X)";
+        case VKD3D_PATCH_COMMAND_TOKEN_COPY_DISPATCH_Y: return "Dispatch (Y)";
+        case VKD3D_PATCH_COMMAND_TOKEN_COPY_DISPATCH_Z: return "Dispatch (Z)";
         default: return "???";
     }
 }

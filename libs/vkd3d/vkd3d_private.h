@@ -4122,6 +4122,9 @@ enum vkd3d_patch_command_token
     /* The address of a word of the sequence's own stream record, the word given as src_offset. */
     VKD3D_PATCH_COMMAND_TOKEN_STREAM_VA_LO = 23,
     VKD3D_PATCH_COMMAND_TOKEN_STREAM_VA_HI = 24,
+    VKD3D_PATCH_COMMAND_TOKEN_COPY_DISPATCH_X = 25,
+    VKD3D_PATCH_COMMAND_TOKEN_COPY_DISPATCH_Y = 26,
+    VKD3D_PATCH_COMMAND_TOKEN_COPY_DISPATCH_Z = 27,
     VKD3D_PATCH_COMMAND_INT_MAX = 0x7fffffff
 };
 
