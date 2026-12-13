@@ -66,6 +66,9 @@
 
 #define VKD3D_MIN_VIEW_DESCRIPTOR_COUNT D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2
 #define VKD3D_MIN_SAMPLER_DESCRIPTOR_COUNT D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE
+/* What a driver at DDI 0102 has to report as MaxSamplerDescriptorHeapSize: the Direct3D 12 runtime
+ * refuses to make a device on a driver that reports less (DirectX-Specs, Vulkan on 12). */
+#define VKD3D_RUNTIME_SAMPLER_DESCRIPTOR_COUNT 4000u
 
 #define VKD3D_TILE_SIZE (65536ull)
 

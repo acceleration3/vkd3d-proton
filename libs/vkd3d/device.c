@@ -9554,6 +9554,11 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device, 
             }
             else
             {
+                const VkPhysicalDeviceVulkan12Properties *limits = &device->device_info.vulkan_1_2_properties;
+
+                if (limits->maxDescriptorSetUpdateAfterBindSamplers >= VKD3D_RUNTIME_SAMPLER_DESCRIPTOR_COUNT &&
+                        limits->maxPerStageDescriptorUpdateAfterBindSamplers >= VKD3D_RUNTIME_SAMPLER_DESCRIPTOR_COUNT)
+                    return VKD3D_RUNTIME_SAMPLER_DESCRIPTOR_COUNT;
                 return VKD3D_MIN_SAMPLER_DESCRIPTOR_COUNT;
             }
 
@@ -9950,8 +9955,10 @@ static void d3d12_device_caps_init_feature_options19(struct d3d12_device *device
     /* We trivially support this by not validating resource types in rendering
      * and computing renderArea to be the intersection of all bound views. */
     options19->MismatchingOutputDimensionsSupported = TRUE;
-    /* Requires SampleCount > 1 for pipelinesm, not just ForcedSamplecount */
-    options19->SupportedSampleCountsWithNoOutputs = 0x1;
+    /* A pipeline with no outputs and SampleCount > 1 rasterizes as one with that ForcedSampleCount does:
+     * at the device's own count where it has it, with the coverage the pixel shader computes where not.
+     * The Direct3D 12 runtime refuses a driver at DDI 0102 that reports less than 1, 4, 8 and 16. */
+    options19->SupportedSampleCountsWithNoOutputs = 0x1f;
     /* D3D12 expectations w.r.t. rounding match Vulkan spec.
      * However, both AMD and Intel native drivers round to even. RADV has no-trunc-coord workarounds.
      * Turnip enables round-to-even behavior for vkd3d. Same for ANV. */

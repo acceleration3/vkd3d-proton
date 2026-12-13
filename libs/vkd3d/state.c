@@ -6092,6 +6092,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     VkShaderStageFlagBits curr_stage, prev_stage;
     struct vkd3d_shader_parameter *shader_param;
     VkSampleCountFlagBits sample_count;
+    unsigned int forced_sample_count;
     const struct vkd3d_format *format;
     unsigned int instance_divisor;
     VkVertexInputRate input_rate;
@@ -6148,9 +6149,16 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     if (desc->sample_desc.Count != 1 && desc->sample_desc.Quality)
         WARN("Ignoring sample quality %u.\n", desc->sample_desc.Quality);
 
-    if (desc->rasterizer_state.ForcedSampleCount)
+    forced_sample_count = desc->rasterizer_state.ForcedSampleCount;
+    /* SupportedSampleCountsWithNoOutputs: SampleDesc.Count > 1 with no outputs is ForcedSampleCount by another
+     * name, except that the pixel shader may run per sample, which only the device's own count gives. */
+    if (forced_sample_count <= 1 && desc->sample_desc.Count > 1 &&
+            !desc->rtv_formats.NumRenderTargets && desc->dsv_format == DXGI_FORMAT_UNKNOWN)
+        forced_sample_count = desc->sample_desc.Count;
+
+    if (forced_sample_count)
     {
-        DXGI_SAMPLE_DESC forced = {desc->rasterizer_state.ForcedSampleCount, 0};
+        DXGI_SAMPLE_DESC forced = {forced_sample_count, 0};
 
         if (desc->rtv_formats.NumRenderTargets || desc->dsv_format != DXGI_FORMAT_UNKNOWN)
             WARN("Ignoring ForcedSampleCount %u with bound targets.\n", forced.Count);
