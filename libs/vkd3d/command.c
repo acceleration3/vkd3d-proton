@@ -3852,7 +3852,7 @@ static void d3d12_command_list_resolve_transfer_waw(struct d3d12_command_list *l
         vk_barrier.srcStageMask = list->transfer_batch.vk_stages;
         vk_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         vk_barrier.dstStageMask = list->transfer_batch.vk_stages;
-        vk_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        vk_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
 
         if ((list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_RESOLVE_BIT) &&
             d3d12_device_prefers_render_pass_resolves(list->device))
@@ -3970,6 +3970,34 @@ static void d3d12_command_list_mark_copy_buffer_write(struct d3d12_command_list 
     tracked_buffer->hazard_begin = offset;
     tracked_buffer->hazard_end = offset + size;
     list->transfer_batch.vk_stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
+}
+
+/* A copy that reads a range an earlier copy of this batch wrote has no state transition between the two
+ * when both are the same buffer, so nothing else orders the read after the write. */
+static void d3d12_command_list_resolve_copy_buffer_read(struct d3d12_command_list *list, VkBuffer vk_buffer,
+        VkDeviceSize offset, VkDeviceSize size, bool sparse)
+{
+    const struct d3d12_tracked_buffer_copy *tracked_buffer;
+    unsigned int i;
+
+    if (sparse)
+    {
+        vk_buffer = VK_NULL_HANDLE;
+        offset %= VKD3D_TILE_SIZE;
+    }
+
+    for (i = 0; i < list->transfer_batch.tracked_copy_buffer_count; i++)
+    {
+        tracked_buffer = &list->transfer_batch.tracked_copy_buffers[i];
+
+        if (vkd3d_tracked_buffer_ranges_may_alias(vk_buffer, offset, size,
+                tracked_buffer->vk_buffer, tracked_buffer->hazard_begin,
+                tracked_buffer->hazard_end - tracked_buffer->hazard_begin))
+        {
+            d3d12_command_list_resolve_transfer_waw(list);
+            return;
+        }
+    }
 }
 
 static VkImageLayout dsv_plane_optimal_mask_to_layout(uint32_t plane_optimal_mask, VkImageAspectFlags image_aspects)
@@ -9819,6 +9847,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_
     VKD3D_BREADCRUMB_RESOURCE(dst_resource);
     VKD3D_BREADCRUMB_BUFFER_COPY(&buffer_copy);
 
+    d3d12_command_list_resolve_copy_buffer_read(list, copy_info.srcBuffer, buffer_copy.srcOffset, buffer_copy.size,
+            !!(src_resource->flags & VKD3D_RESOURCE_RESERVED));
     d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer, buffer_copy.dstOffset, buffer_copy.size,
             !!(dst_resource->flags & VKD3D_RESOURCE_RESERVED));
     VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
