@@ -1058,7 +1058,10 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
             && desc->SampleDesc.Count == 1)
         image_info->flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
-    if (device->device_info.maintenance_11_features.maintenance11 && (
+    /* NVIDIA makes no linear image with this flag, and linear is the only tiling
+     * it has for R32G32B32, which D3D12 reports as a texture for every driver. */
+    if (device->device_info.maintenance_11_features.maintenance11 &&
+            format->vk_image_tiling != VK_IMAGE_TILING_LINEAR && (
             desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
             desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D))
     {
