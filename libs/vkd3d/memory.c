@@ -945,7 +945,7 @@ void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_de
     else if (device->memory_info.vram_account && allocation->paged_out)
         vkd3d_vram_gate->drop_paged(device->memory_info.vram_account, allocation->size);
     else if (device->memory_info.vram_account &&
-            (device->memory_properties.memoryTypes[allocation->vk_memory_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            d3d12_device_memory_type_is_video(device, allocation->vk_memory_type))
         vkd3d_vram_gate->give(device->memory_info.vram_account, allocation->size);
     else if (device->memory_info.vram_account)
         vkd3d_vram_gate->give_host(device->memory_info.vram_account, allocation->size);
@@ -1140,7 +1140,7 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
         }
 
         vram_gated = memory_info->vram_account && !vkd3d_memory_imported &&
-                (memory_props->memoryTypes[candidate_type_index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                d3d12_device_memory_type_is_video(device, candidate_type_index);
         host_gated = memory_info->vram_account && !vkd3d_memory_imported && !vram_gated;
 
         if (host_gated && !vkd3d_vram_gate->take_host(memory_info->vram_account, size))
@@ -1254,7 +1254,7 @@ void vkd3d_page_out_device_memory(struct d3d12_device *device, struct vkd3d_devi
 
     if (!account || !vkd3d_vram_gate || allocation->imported || allocation->paged_out ||
             allocation->vk_memory == VK_NULL_HANDLE ||
-            !(device->memory_properties.memoryTypes[allocation->vk_memory_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            !d3d12_device_memory_type_is_video(device, allocation->vk_memory_type))
         return;
     vkd3d_vram_gate->page_out(account, allocation->size);
     allocation->paged_out = true;
