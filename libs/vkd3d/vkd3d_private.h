@@ -886,6 +886,8 @@ struct vkd3d_device_memory_allocation
     uint32_t vk_memory_type;
     VkDeviceSize size;
     bool imported;
+    /* accel-virt: evicted, and no longer counted in the embedder's video memory. */
+    bool paged_out;
 };
 
 struct vkd3d_memory_allocation
@@ -4859,9 +4861,17 @@ struct vkd3d_vram_gate
     uint64_t (*cap)(void *account);
     int (*take_host)(void *account, uint64_t bytes);
     void (*give_host)(void *account, uint64_t bytes);
+    int (*relief_wanted)(void *account);
+    void (*page_out)(void *account, uint64_t bytes);
+    int (*page_in)(void *account, uint64_t bytes);
+    void (*drop_paged)(void *account, uint64_t bytes);
 };
 
 extern const struct vkd3d_vram_gate *vkd3d_vram_gate;
+
+struct vkd3d_device_memory_allocation;
+void vkd3d_page_out_device_memory(struct d3d12_device *device, struct vkd3d_device_memory_allocation *allocation);
+bool vkd3d_page_in_device_memory(struct d3d12_device *device, struct vkd3d_device_memory_allocation *allocation);
 
 struct vkd3d_lifecycle_gates
 {

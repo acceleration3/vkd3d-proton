@@ -942,6 +942,8 @@ void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_de
 
     if (allocation->imported)
         ;
+    else if (device->memory_info.vram_account && allocation->paged_out)
+        vkd3d_vram_gate->drop_paged(device->memory_info.vram_account, allocation->size);
     else if (device->memory_info.vram_account &&
             (device->memory_properties.memoryTypes[allocation->vk_memory_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
         vkd3d_vram_gate->give(device->memory_info.vram_account, allocation->size);
@@ -1240,7 +1242,35 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
     allocation->vk_memory_type = allocate_info.memoryTypeIndex;
     allocation->size = size;
     allocation->imported = vkd3d_memory_imported;
+    allocation->paged_out = false;
     return S_OK;
+}
+
+/* accel-virt: memory the application evicted is the driver's to move to system memory when the video memory is wanted
+ * (the caller set its priority to the lowest), so the embedder stops counting it as video memory. */
+void vkd3d_page_out_device_memory(struct d3d12_device *device, struct vkd3d_device_memory_allocation *allocation)
+{
+    void *account = device->memory_info.vram_account;
+
+    if (!account || !vkd3d_vram_gate || allocation->imported || allocation->paged_out ||
+            allocation->vk_memory == VK_NULL_HANDLE ||
+            !(device->memory_properties.memoryTypes[allocation->vk_memory_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        return;
+    vkd3d_vram_gate->page_out(account, allocation->size);
+    allocation->paged_out = true;
+}
+
+/* False where the embedder has no video memory left for it: the memory stays evicted. */
+bool vkd3d_page_in_device_memory(struct d3d12_device *device, struct vkd3d_device_memory_allocation *allocation)
+{
+    void *account = device->memory_info.vram_account;
+
+    if (!account || !vkd3d_vram_gate || !allocation->paged_out)
+        return true;
+    if (!vkd3d_vram_gate->page_in(account, allocation->size))
+        return false;
+    allocation->paged_out = false;
+    return true;
 }
 
 HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,

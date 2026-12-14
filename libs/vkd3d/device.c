@@ -7272,6 +7272,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
             D3D12_RESIDENCY_PRIORITY priority;
             ID3D12Resource *resource_iface;
             ID3D12Heap *heap_iface;
+            bool refused = false;
 
             if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Heap, (void**)&heap_iface)))
             {
@@ -7282,7 +7283,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
                     memory = heap_object->allocation.device_allocation.vk_memory;
                     spinlock_acquire(&heap_object->priority.spinlock);
                     priority = heap_object->priority.d3d12priority;
-                    heap_object->priority.residency_count++;
+                    refused = !vkd3d_page_in_device_memory(device, &heap_object->allocation.device_allocation);
+                    if (!refused)
+                        heap_object->priority.residency_count++;
                     spinlock_release(&heap_object->priority.spinlock);
                 }
 
@@ -7297,12 +7300,18 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
                     memory = resource_object->mem.device_allocation.vk_memory;
                     spinlock_acquire(&resource_object->priority.spinlock);
                     priority = resource_object->priority.d3d12priority;
-                    resource_object->priority.residency_count++;
+                    refused = !vkd3d_page_in_device_memory(device, &resource_object->mem.device_allocation);
+                    if (!refused)
+                        resource_object->priority.residency_count++;
                     spinlock_release(&resource_object->priority.spinlock);
                 }
 
                 ID3D12Resource_Release(resource_iface);
             }
+
+            /* accel-virt: no video memory is left for it; what was made resident before it stays resident. */
+            if (refused)
+                return E_OUTOFMEMORY;
 
             if (memory)
             {
@@ -7359,6 +7368,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
                     memory = heap_object->allocation.device_allocation.vk_memory;
                     spinlock_acquire(&heap_object->priority.spinlock);
                     now_evicted = (0 == --heap_object->priority.residency_count);
+                    if (now_evicted)
+                        vkd3d_page_out_device_memory(device, &heap_object->allocation.device_allocation);
                     spinlock_release(&heap_object->priority.spinlock);
                 }
 
@@ -7373,6 +7384,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
                     memory = resource_object->mem.device_allocation.vk_memory;
                     spinlock_acquire(&resource_object->priority.spinlock);
                     now_evicted = (0 == --resource_object->priority.residency_count);
+                    if (now_evicted)
+                        vkd3d_page_out_device_memory(device, &resource_object->mem.device_allocation);
                     spinlock_release(&resource_object->priority.spinlock);
                 }
 
