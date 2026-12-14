@@ -4803,7 +4803,7 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
     }
 
     object->priority.allows_dynamic_residency = 
-        device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory &&
+        d3d12_device_tracks_residency(device) &&
         object->mem.chunk == NULL /* not suballocated */ &&
         (device->memory_properties.memoryTypes[object->mem.device_allocation.vk_memory_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 

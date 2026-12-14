@@ -389,7 +389,7 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap, struct d3d12_device *dev
     }
 
     heap->priority.allows_dynamic_residency = 
-        device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory &&
+        d3d12_device_tracks_residency(device) &&
         heap->allocation.chunk == NULL /* not suballocated */ &&
         (device->memory_properties.memoryTypes[heap->allocation.device_allocation.vk_memory_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 

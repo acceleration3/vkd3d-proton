@@ -7262,7 +7262,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
     TRACE("iface %p, object_count %u, objects %p\n",
             iface, object_count, objects);
 
-    if (device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
+    if (d3d12_device_tracks_residency(device))
     {
         uint32_t i;
 
@@ -7313,7 +7313,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
             if (refused)
                 return E_OUTOFMEMORY;
 
-            if (memory)
+            if (memory && device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
             {
                 VK_CALL(vkSetDeviceMemoryPriorityEXT(device->vk_device, memory, vkd3d_convert_to_vk_prio(priority)));
             }
@@ -7348,7 +7348,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
     TRACE("iface %p, object_count %u, objects %p\n",
             iface, object_count, objects);
 
-    if (device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
+    if (d3d12_device_tracks_residency(device))
     {
         uint32_t i;
 
@@ -7392,7 +7392,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
                 ID3D12Resource_Release(resource_iface);
             }
 
-            if (memory && now_evicted)
+            if (memory && now_evicted && device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
             {
                 VK_CALL(vkSetDeviceMemoryPriorityEXT(device->vk_device, memory, 0.0f));
             }
