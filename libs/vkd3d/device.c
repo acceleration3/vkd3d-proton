@@ -2686,6 +2686,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
             physical_device_info->conditional_rendering_features.conditionalRendering = VK_FALSE;
         if (strstr(withheld, "framebufferNoAttachmentsSampleCounts"))
             physical_device_info->properties2.properties.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        if (strstr(withheld, "conservativeRasterization"))
+            vulkan_info->EXT_conservative_rasterization = false;
     }
 
     /* Don't need or require this. Dynamic patch control points is nice, but not required. */
