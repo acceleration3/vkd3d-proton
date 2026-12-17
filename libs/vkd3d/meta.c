@@ -757,9 +757,11 @@ static void vkd3d_copy_buffer_image_ops_cleanup(struct vkd3d_copy_buffer_image_o
 
     VK_CALL(vkDestroyPipeline(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_buffer_to_d24, NULL));
     VK_CALL(vkDestroyPipeline(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_d24_to_buffer, NULL));
+    VK_CALL(vkDestroyPipeline(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_rgb32_texels, NULL));
 
     VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_layout_buffer_to_d24, NULL));
     VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_layout_d24_to_buffer, NULL));
+    VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_layout_rgb32_texels, NULL));
 
     VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, meta_copy_buffer_image_ops->vk_set_layout_d24_to_buffer, NULL));
 }
@@ -820,6 +822,20 @@ static HRESULT vkd3d_copy_buffer_image_ops_init(struct vkd3d_copy_buffer_image_o
             NULL, false, NULL, &meta_copy_buffer_image_ops->vk_pipeline_buffer_to_d24)) < 0)
         goto fail;
 
+    push_constant_range.size = sizeof(struct vkd3d_copy_rgb32_texels_args);
+
+    if ((vr = vkd3d_meta_create_pipeline_layout(device, 0, VK_NULL_HANDLE,
+            &push_constant_range, &meta_copy_buffer_image_ops->vk_pipeline_layout_rgb32_texels)))
+    {
+        ERR("Failed to create pipeline layout, vr %d.\n", vr);
+        goto fail;
+    }
+
+    if ((vr = vkd3d_meta_create_compute_pipeline(device, sizeof(cs_copy_rgb32_texels),
+            cs_copy_rgb32_texels, meta_copy_buffer_image_ops->vk_pipeline_layout_rgb32_texels,
+            NULL, false, NULL, &meta_copy_buffer_image_ops->vk_pipeline_rgb32_texels)) < 0)
+        goto fail;
+
     return S_OK;
 
 fail:
@@ -860,6 +876,13 @@ HRESULT vkd3d_meta_get_copy_buffer_to_scratch_pipeline(struct vkd3d_meta_ops *me
     {
         info->vk_pipeline = ops->vk_pipeline_buffer_to_d24;
         info->vk_pipeline_layout = ops->vk_pipeline_layout_buffer_to_d24;
+        return S_OK;
+    }
+
+    if (vkd3d_format_is_widened(image_format))
+    {
+        info->vk_pipeline = ops->vk_pipeline_rgb32_texels;
+        info->vk_pipeline_layout = ops->vk_pipeline_layout_rgb32_texels;
         return S_OK;
     }
 

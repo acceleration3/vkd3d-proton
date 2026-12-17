@@ -817,12 +817,6 @@ static bool vkd3d_format_needs_extended_usage(const struct vkd3d_format *format,
     return (supported_flags & required_flags) != required_flags;
 }
 
-static bool vkd3d_format_needs_compute_copies(const struct vkd3d_format *format)
-{
-    /* Enable compute shader path for D24 copies that require data conversion */
-    return (format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) && format->is_emulated;
-}
-
 struct vkd3d_image_create_info
 {
     struct vkd3d_format_compatibility_list format_compat_list;
@@ -2958,11 +2952,11 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_WriteToSubresource(d3d12_resourc
 
     d3d12_resource_get_map_ptr(resource, (void **)&dst_data);
 
-    dst_data += subresource_layout->offset + vkd3d_format_get_data_offset(format,
+    dst_data += subresource_layout->offset + vkd3d_format_get_stored_data_offset(format,
             subresource_layout->row_pitch, subresource_layout->depth_pitch, offset.x, offset.y, offset.z);
 
-    vkd3d_format_copy_data(format, src_data, src_row_pitch, src_slice_pitch, dst_data,
-            subresource_layout->row_pitch, subresource_layout->depth_pitch, extent.width, extent.height, extent.depth);
+    vkd3d_format_copy_data(format, src_data, format->byte_count * format->block_byte_count, src_row_pitch,
+            src_slice_pitch, dst_data, vkd3d_format_stored_block_byte_count(format), subresource_layout->row_pitch, subresource_layout->depth_pitch, extent.width, extent.height, extent.depth);
 
     mapped_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
     mapped_range.memory = resource->mem.device_allocation.vk_memory;
@@ -3042,7 +3036,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_ReadFromSubresource(d3d12_resour
 
     d3d12_resource_get_map_ptr(resource, (void **)&src_data);
 
-    src_data += subresource_layout->offset + vkd3d_format_get_data_offset(format,
+    src_data += subresource_layout->offset + vkd3d_format_get_stored_data_offset(format,
             subresource_layout->row_pitch, subresource_layout->depth_pitch, src_box->left, src_box->top, src_box->front);
 
     mapped_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
@@ -3053,8 +3047,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_ReadFromSubresource(d3d12_resour
     vkd3d_mapped_memory_range_align(device, &mapped_range, resource->mem.device_allocation.size);
     VK_CALL(vkInvalidateMappedMemoryRanges(device->vk_device, 1, &mapped_range));
 
-    vkd3d_format_copy_data(format, src_data, subresource_layout->row_pitch,
-            subresource_layout->depth_pitch, dst_data, dst_row_pitch, dst_slice_pitch,
+    vkd3d_format_copy_data(format, src_data, vkd3d_format_stored_block_byte_count(format), subresource_layout->row_pitch,
+            subresource_layout->depth_pitch, dst_data, format->byte_count * format->block_byte_count, dst_row_pitch, dst_slice_pitch,
             src_box->right - src_box->left, src_box->bottom - src_box->top, src_box->back - src_box->front);
 
     return S_OK;
@@ -4356,6 +4350,9 @@ static size_t vkd3d_compute_resource_layouts_from_desc(struct d3d12_device *devi
         block_count.width = align(block_count.width, format_footprint.block_width) / format_footprint.block_width;
         block_count.height = align(block_count.height, format_footprint.block_height) / format_footprint.block_height;
 
+        if (vkd3d_format_is_widened(format))
+            format_footprint.block_byte_count = vkd3d_format_stored_block_byte_count(format);
+
         if (layouts)
         {
             layouts[i].offset = offset;
@@ -5482,7 +5479,7 @@ bool vkd3d_create_vk_buffer_view(struct d3d12_device *device,
     memset(&view_desc, 0, sizeof(view_desc));
     view_desc.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
     view_desc.buffer = vk_buffer;
-    view_desc.format = format->vk_format;
+    view_desc.format = format->vk_buffer_format;
     view_desc.offset = offset;
     view_desc.range = range;
 
@@ -5823,6 +5820,10 @@ static void vkd3d_set_view_swizzle_for_format(VkComponentMapping *components,
             FIXME("Alpha swizzle is not supported.\n");
         }
     }
+
+    /* The fourth channel of a widened image is not the application's, which reads one there. */
+    if (vkd3d_format_is_widened(format) && allowed_swizzle)
+        components->a = VK_COMPONENT_SWIZZLE_ONE;
 
     if (format->dxgi_format == DXGI_FORMAT_B8G8R8X8_UNORM
             || format->dxgi_format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)

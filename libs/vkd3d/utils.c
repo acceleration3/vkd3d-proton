@@ -623,11 +623,67 @@ void vkd3d_format_compatibility_list_add_format(struct vkd3d_format_compatibilit
     }
 }
 
-static HRESULT vkd3d_init_format_compatibility_lists(struct d3d12_device *device)
+static bool vkd3d_device_widens_rgb32(struct d3d12_device *device)
+{
+    static const VkFormat rgb32_formats[] =
+            {VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SINT};
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkPhysicalDeviceImageFormatInfo2 info;
+    VkImageFormatProperties2 props;
+    VkImageTiling tiling;
+    unsigned int i;
+    bool mipped;
+
+    /* A typeless texture is viewed as any of the three, so either all are widened or none is. */
+    for (i = 0; i < ARRAY_SIZE(rgb32_formats); i++)
+    {
+        mipped = false;
+
+        for (tiling = VK_IMAGE_TILING_OPTIMAL; tiling <= VK_IMAGE_TILING_LINEAR; tiling++)
+        {
+            memset(&info, 0, sizeof(info));
+            info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+            info.format = rgb32_formats[i];
+            info.type = VK_IMAGE_TYPE_2D;
+            info.tiling = tiling;
+            info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+            memset(&props, 0, sizeof(props));
+            props.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+
+            if (VK_CALL(vkGetPhysicalDeviceImageFormatProperties2(device->vk_physical_device, &info, &props)) == VK_SUCCESS &&
+                    props.imageFormatProperties.maxMipLevels > 1 && props.imageFormatProperties.maxArrayLayers > 1)
+                mipped = true;
+        }
+
+        if (!mipped)
+            return true;
+    }
+
+    return false;
+}
+
+static VkFormat vkd3d_widened_vk_format(VkFormat vk_format)
+{
+    switch (vk_format)
+    {
+        case VK_FORMAT_R32G32B32_SFLOAT:
+            return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case VK_FORMAT_R32G32B32_UINT:
+            return VK_FORMAT_R32G32B32A32_UINT;
+        case VK_FORMAT_R32G32B32_SINT:
+            return VK_FORMAT_R32G32B32A32_SINT;
+        default:
+            return vk_format;
+    }
+}
+
+static HRESULT vkd3d_init_format_compatibility_lists(struct d3d12_device *device, bool widen_rgb32)
 {
     struct vkd3d_format_compatibility_list *lists, *dst;
     const struct dxgi_format_compatibility_list *src;
     unsigned int count;
+    VkFormat vk_format;
     unsigned int i, j;
 
     device->format_compatibility_list_count = 0;
@@ -648,10 +704,14 @@ static HRESULT vkd3d_init_format_compatibility_lists(struct d3d12_device *device
         dst->uint_format = src->uint_format;
         dst->typeless_format = src->typeless_format;
 
-        vkd3d_format_compatibility_list_add_format(dst, vkd3d_get_vk_format(src->image_format));
+        vk_format = vkd3d_get_vk_format(src->image_format);
+        vkd3d_format_compatibility_list_add_format(dst, widen_rgb32 ? vkd3d_widened_vk_format(vk_format) : vk_format);
 
         for (j = 0; j < ARRAY_SIZE(src->view_formats) && src->view_formats[j]; j++)
-            vkd3d_format_compatibility_list_add_format(dst, vkd3d_get_vk_format(src->view_formats[j]));
+        {
+            vk_format = vkd3d_get_vk_format(src->view_formats[j]);
+            vkd3d_format_compatibility_list_add_format(dst, widen_rgb32 ? vkd3d_widened_vk_format(vk_format) : vk_format);
+        }
     }
 
     device->format_compatibility_list_count = count;
@@ -771,6 +831,7 @@ static HRESULT vkd3d_init_depth_stencil_formats(struct d3d12_device *device)
             format->is_emulated = true;
         }
 
+        format->vk_buffer_format = format->vk_format;
         vkd3d_get_vk_format_properties(device, format->vk_format, &properties);
 
         /* We cannot cast depth stencil formats in Vulkan, so features == castable. */
@@ -794,12 +855,13 @@ static void vkd3d_cleanup_depth_stencil_formats(struct d3d12_device *device)
     device->depth_stencil_formats = NULL;
 }
 
-static HRESULT vkd3d_init_formats(struct d3d12_device *device)
+static HRESULT vkd3d_init_formats(struct d3d12_device *device, bool widen_rgb32)
 {
     const struct vkd3d_format_compatibility_list *list;
     VkFormatProperties3 a8_properties, r8_properties;
     VkFormatFeatureFlags r8_unique_features;
     struct vkd3d_format *formats, *format;
+    VkFormatFeatureFlags2 told_features;
     VkFormatProperties3 properties;
     DXGI_FORMAT dxgi_format;
     unsigned int i, j;
@@ -836,6 +898,8 @@ static HRESULT vkd3d_init_formats(struct d3d12_device *device)
 
     if (emulate_a8)
         WARN("Mapping VK_FORMAT_A8_UNORM_KHR to VK_FORMAT_R8_UNORM.\n");
+    if (widen_rgb32)
+        WARN("Storing images of the R32G32B32 formats as R32G32B32A32.\n");
 
     for (i = 0; i < ARRAY_SIZE(vkd3d_formats); ++i)
     {
@@ -850,7 +914,21 @@ static HRESULT vkd3d_init_formats(struct d3d12_device *device)
             format->is_emulated = true;
         }
 
+        format->vk_buffer_format = format->vk_format;
         vkd3d_get_vk_format_properties(device, format->vk_format, &properties);
+        told_features = ~(VkFormatFeatureFlags2)0;
+
+        if (widen_rgb32 && vkd3d_widened_vk_format(format->vk_format) != format->vk_format)
+        {
+            /* The stored format makes the images, the format the application names says what it may do with them:
+             * rendering, storage and sparse images of 96-bit texels stay unsupported. */
+            told_features = properties.optimalTilingFeatures | properties.linearTilingFeatures;
+            format->vk_format = vkd3d_widened_vk_format(format->vk_format);
+            format->is_emulated = true;
+            format->vk_format_features_buffer = properties.bufferFeatures;
+            vkd3d_get_vk_format_properties(device, format->vk_format, &properties);
+            properties.bufferFeatures = format->vk_format_features_buffer;
+        }
 
         if ((properties.optimalTilingFeatures & feature_mask) || !(properties.linearTilingFeatures & feature_mask))
         {
@@ -880,6 +958,14 @@ static HRESULT vkd3d_init_formats(struct d3d12_device *device)
         }
 
         vkd3d_init_format_sample_counts(device, format);
+
+        if (vkd3d_format_is_widened(format))
+        {
+            format->vk_format_features &= told_features;
+            format->vk_format_features_castable &= told_features;
+            format->supported_sample_counts &= VK_SAMPLE_COUNT_1_BIT;
+            format->supported_sparse_sample_counts = 0;
+        }
     }
 
     device->formats = formats;
@@ -896,18 +982,19 @@ static void vkd3d_cleanup_formats(struct d3d12_device *device)
 
 HRESULT vkd3d_init_format_info(struct d3d12_device *device)
 {
+    const bool widen_rgb32 = vkd3d_device_widens_rgb32(device);
     HRESULT hr;
 
     if (FAILED(hr = vkd3d_init_depth_stencil_formats(device)))
         return hr;
 
-    if (FAILED(hr = vkd3d_init_format_compatibility_lists(device)))
+    if (FAILED(hr = vkd3d_init_format_compatibility_lists(device, widen_rgb32)))
     {
         vkd3d_cleanup_depth_stencil_formats(device);
         return hr;
     }
 
-    if (FAILED(hr = vkd3d_init_formats(device)))
+    if (FAILED(hr = vkd3d_init_formats(device, widen_rgb32)))
     {
         vkd3d_cleanup_depth_stencil_formats(device);
         vkd3d_cleanup_format_compatibility_lists(device);
@@ -1003,23 +1090,23 @@ VkFormat vkd3d_internal_get_vk_format(const struct d3d12_device *device, DXGI_FO
     const struct vkd3d_format *format;
 
     if ((format = vkd3d_get_format(device, dxgi_format, false)))
-        return format->vk_format;
+        return format->vk_buffer_format;
 
     return VK_FORMAT_UNDEFINED;
 }
 
-void vkd3d_format_copy_data(const struct vkd3d_format *format, const uint8_t *src,
-        unsigned int src_row_pitch, unsigned int src_slice_pitch, uint8_t *dst, unsigned int dst_row_pitch,
-        unsigned int dst_slice_pitch, unsigned int w, unsigned int h, unsigned int d)
+void vkd3d_format_copy_data(const struct vkd3d_format *format, const uint8_t *src, unsigned int src_block_size,
+        unsigned int src_row_pitch, unsigned int src_slice_pitch, uint8_t *dst, unsigned int dst_block_size,
+        unsigned int dst_row_pitch, unsigned int dst_slice_pitch, unsigned int w, unsigned int h, unsigned int d)
 {
-    unsigned int row_block_count, row_count, row_size, slice, row;
+    const unsigned int kept_size = min(src_block_size, dst_block_size);
+    unsigned int row_block_count, row_count, slice, row, block;
     unsigned int slice_count = d;
     const uint8_t *src_row;
     uint8_t *dst_row;
 
     row_block_count = (w + format->block_width - 1) / format->block_width;
     row_count = (h + format->block_height - 1) / format->block_height;
-    row_size = row_block_count * format->byte_count * format->block_byte_count;
 
     for (slice = 0; slice < slice_count; ++slice)
     {
@@ -1027,7 +1114,15 @@ void vkd3d_format_copy_data(const struct vkd3d_format *format, const uint8_t *sr
         {
             src_row = &src[slice * src_slice_pitch + row * src_row_pitch];
             dst_row = &dst[slice * dst_slice_pitch + row * dst_row_pitch];
-            memcpy(dst_row, src_row, row_size);
+
+            if (src_block_size == dst_block_size)
+            {
+                memcpy(dst_row, src_row, row_block_count * kept_size);
+                continue;
+            }
+
+            for (block = 0; block < row_block_count; ++block)
+                memcpy(&dst_row[block * dst_block_size], &src_row[block * src_block_size], kept_size);
         }
     }
 }

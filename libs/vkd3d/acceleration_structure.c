@@ -142,8 +142,8 @@ static bool vkd3d_acceleration_structure_convert_sphere_formats(const struct d3d
         return false;
     }
 
-    *vk_vertex_format = vertex->vk_format;
-    *vk_radius_format = radius->vk_format;
+    *vk_vertex_format = vertex->vk_buffer_format;
+    *vk_radius_format = radius->vk_buffer_format;
     return true;
 }
 

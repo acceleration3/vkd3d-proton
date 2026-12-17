@@ -6633,7 +6633,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
 
         graphics->attributes[j].location = signature_element->register_index;
         graphics->attributes[j].binding = e->InputSlot;
-        graphics->attributes[j].format = format->vk_format;
+        graphics->attributes[j].format = format->vk_buffer_format;
         if (e->AlignedByteOffset != D3D12_APPEND_ALIGNED_ELEMENT)
             graphics->attributes[j].offset = e->AlignedByteOffset;
         else

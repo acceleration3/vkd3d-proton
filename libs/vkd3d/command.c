@@ -10603,6 +10603,20 @@ static bool validate_d3d12_box(const D3D12_BOX *box)
             && box->back > box->front;
 }
 
+static bool vkd3d_image_copy_needs_conversion(const struct vkd3d_image_copy_info *info,
+        const struct vkd3d_format *image_format)
+{
+    /* A copy of the stencil aspect alone needs none. */
+    return vkd3d_format_needs_compute_copies(image_format) &&
+            (info->copy.buffer_image.imageSubresource.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_COLOR_BIT));
+}
+
+static bool vkd3d_image_copy_samples_source(const struct vkd3d_image_copy_info *info)
+{
+    /* Widened images are copied to scratch memory as they are stored and converted there. */
+    return info->needs_conversion && !vkd3d_format_is_widened(info->src_format);
+}
+
 static bool d3d12_command_list_init_copy_texture_region(struct d3d12_command_list *list,
         const D3D12_TEXTURE_COPY_LOCATION *dst,
         UINT dst_x, UINT dst_y, UINT dst_z,
@@ -10655,9 +10669,8 @@ static bool d3d12_command_list_init_copy_texture_region(struct d3d12_command_lis
                 &src_resource->desc, out->src_format, out->dst_format, src_box, dst_x, dst_y, dst_z);
         out->copy.buffer_image.bufferOffset += dst_resource->mem.offset;
 
-        out->needs_conversion = (out->copy.buffer_image.imageSubresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
-                out->src_format->is_emulated;
-        out->src_layout = d3d12_resource_pick_layout(src_resource, out->needs_conversion
+        out->needs_conversion = vkd3d_image_copy_needs_conversion(out, out->src_format);
+        out->src_layout = d3d12_resource_pick_layout(src_resource, vkd3d_image_copy_samples_source(out)
             ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         out->batch_type = VKD3D_BATCH_TYPE_COPY_IMAGE_TO_BUFFER;
     }
@@ -10683,8 +10696,7 @@ static bool d3d12_command_list_init_copy_texture_region(struct d3d12_command_lis
                 &dst_resource->desc, out->src_format, out->dst_format, src_box, dst_x, dst_y, dst_z);
         out->copy.buffer_image.bufferOffset += src_resource->mem.offset;
 
-        out->needs_conversion = (out->copy.buffer_image.imageSubresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
-                out->dst_format->is_emulated;
+        out->needs_conversion = vkd3d_image_copy_needs_conversion(out, out->dst_format);
         out->dst_layout = d3d12_resource_pick_layout(dst_resource, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         out->writes_full_subresource = d3d12_image_copy_writes_full_subresource(dst_resource,
                 &out->copy.buffer_image.imageExtent, &out->copy.buffer_image.imageSubresource);
@@ -11005,10 +11017,7 @@ static bool d3d12_command_list_copy_requires_complex_barrier(
 
     /* We always handle these inline, unless the format is emulated. */
     if (info->batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE_TO_BUFFER)
-    {
-        return (info->copy.buffer_image.imageSubresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
-                info->src_format->is_emulated;
-    }
+        return info->needs_conversion;
 
     /* Simple WAW hazards are OK, we can handle those inline. Mismatch in aspects might require fallback copies. */
     return info->writes_full_subresource ||
@@ -11084,7 +11093,7 @@ static void d3d12_command_list_before_copy_texture_region(struct d3d12_command_l
                     VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_NONE;
             list->transfer_batch.tracked_copy_buffer_count = 0;
 
-            if (info->needs_conversion)
+            if (vkd3d_image_copy_samples_source(info))
             {
                 dst_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                 dst_access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
@@ -11314,6 +11323,128 @@ static void d3d12_command_list_copy_buffer_to_scratch_compute(struct d3d12_comma
     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
 }
 
+static void d3d12_command_list_dispatch_rgb32_texels(struct d3d12_command_list *list,
+        const struct vkd3d_format *image_format, const struct vkd3d_copy_rgb32_texels_args *args)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct vkd3d_copy_image_info copy_pipeline_info;
+    VkDependencyInfo dep_info;
+    VkMemoryBarrier2 barrier;
+
+    d3d12_command_list_invalidate_current_pipeline(list, true);
+    d3d12_command_list_update_global_descriptor_buffer_meta(list);
+
+    if (FAILED(vkd3d_meta_get_copy_buffer_to_scratch_pipeline(&list->device->meta_ops,
+            image_format, &copy_pipeline_info, false)))
+    {
+        ERR("Failed to get texel copy pipeline.\n");
+        return;
+    }
+
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+    memset(&dep_info, 0, sizeof(dep_info));
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep_info.memoryBarrierCount = 1u;
+    dep_info.pMemoryBarriers = &barrier;
+
+    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+    VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, copy_pipeline_info.vk_pipeline));
+
+    d3d12_command_list_meta_push_data(list, list->cmd.vk_command_buffer,
+            copy_pipeline_info.vk_pipeline_layout,
+            VK_SHADER_STAGE_COMPUTE_BIT, sizeof(*args), args);
+
+    VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer,
+            vkd3d_compute_workgroup_count(args->extent.width, 8),
+            vkd3d_compute_workgroup_count(args->extent.height, 8), args->extent.depth));
+
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+}
+
+static void d3d12_command_list_widen_buffer_to_scratch(struct d3d12_command_list *list,
+        const struct vkd3d_image_copy_info *info, const struct vkd3d_scratch_allocation *scratch,
+        const struct d3d12_resource *src_resource)
+{
+    const D3D12_SUBRESOURCE_FOOTPRINT *footprint = &info->src.PlacedFootprint.Footprint;
+    struct vkd3d_copy_rgb32_texels_args args;
+
+    memset(&args, 0, sizeof(args));
+    args.dst_va = scratch->va;
+    args.src_va = src_resource->res.va + info->copy.buffer_image.bufferOffset - src_resource->mem.offset;
+    args.extent = info->copy.buffer_image.imageExtent;
+    args.dst_texel_words = vkd3d_format_stored_block_byte_count(info->dst_format) / sizeof(uint32_t);
+    args.dst_row_words = args.extent.width * args.dst_texel_words;
+    args.dst_slice_words = args.extent.height * args.dst_row_words;
+    args.src_texel_words = info->dst_format->byte_count / sizeof(uint32_t);
+    args.src_row_words = footprint->RowPitch / sizeof(uint32_t);
+    args.src_slice_words = footprint->Height * args.src_row_words;
+
+    d3d12_command_list_dispatch_rgb32_texels(list, info->dst_format, &args);
+}
+
+static void d3d12_command_list_copy_widened_image_to_buffer(struct d3d12_command_list *list,
+        const struct vkd3d_image_copy_info *info, const struct d3d12_resource *dst_resource,
+        const struct d3d12_resource *src_resource)
+{
+    const D3D12_SUBRESOURCE_FOOTPRINT *footprint = &info->dst.PlacedFootprint.Footprint;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct vkd3d_copy_rgb32_texels_args args;
+    struct vkd3d_scratch_allocation scratch;
+    VkCopyImageToBufferInfo2 copy_info;
+    VkBufferImageCopy2 region;
+    VkDeviceSize scratch_size;
+
+    memset(&args, 0, sizeof(args));
+    args.extent = info->copy.buffer_image.imageExtent;
+    args.src_texel_words = vkd3d_format_stored_block_byte_count(info->src_format) / sizeof(uint32_t);
+    args.src_row_words = args.extent.width * args.src_texel_words;
+    args.src_slice_words = args.extent.height * args.src_row_words;
+    args.dst_texel_words = info->src_format->byte_count / sizeof(uint32_t);
+    args.dst_row_words = footprint->RowPitch / sizeof(uint32_t);
+    args.dst_slice_words = footprint->Height * args.dst_row_words;
+
+    scratch_size = (VkDeviceSize)args.src_slice_words * args.extent.depth * sizeof(uint32_t);
+
+    if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
+            VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE, scratch_size, 16, ~0u, &scratch))
+    {
+        ERR("Failed to allocate scratch memory.\n");
+        return;
+    }
+
+    region = info->copy.buffer_image;
+    region.bufferOffset = scratch.offset;
+    region.bufferRowLength = 0u;
+    region.bufferImageHeight = 0u;
+
+    copy_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2;
+    copy_info.pNext = NULL;
+    copy_info.srcImage = src_resource->res.vk_image;
+    copy_info.srcImageLayout = info->src_layout;
+    copy_info.dstBuffer = scratch.buffer;
+    copy_info.regionCount = 1;
+    copy_info.pRegions = &region;
+
+    VK_CALL(vkCmdCopyImageToBuffer2(list->cmd.vk_command_buffer, &copy_info));
+
+    args.src_va = scratch.va;
+    args.dst_va = dst_resource->res.va + info->copy.buffer_image.bufferOffset - dst_resource->mem.offset;
+
+    d3d12_command_list_dispatch_rgb32_texels(list, info->src_format, &args);
+}
+
 static void d3d12_command_list_copy_texture_region(struct d3d12_command_list *list,
         struct d3d12_command_list_barrier_batch *batch,
         struct vkd3d_image_copy_info *info)
@@ -11341,8 +11472,10 @@ static void d3d12_command_list_copy_texture_region(struct d3d12_command_list *li
             /* Buffer WAW tracking doesn't know about compute, so flush that here */
             d3d12_command_list_resolve_transfer_waw(list);
 
-            d3d12_command_list_copy_image_to_buffer_compute(list, info,
-                    dst_resource, src_resource);
+            if (vkd3d_format_is_widened(info->src_format))
+                d3d12_command_list_copy_widened_image_to_buffer(list, info, dst_resource, src_resource);
+            else
+                d3d12_command_list_copy_image_to_buffer_compute(list, info, dst_resource, src_resource);
         }
         else
         {
@@ -11364,7 +11497,7 @@ static void d3d12_command_list_copy_texture_region(struct d3d12_command_list *li
 
         if (!unified || info->needs_conversion)
         {
-            VkPipelineStageFlags2 src_stage = info->needs_conversion
+            VkPipelineStageFlags2 src_stage = vkd3d_image_copy_samples_source(info)
                 ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_COPY_BIT;
 
             d3d12_command_list_transition_image_layout(list, batch, src_resource,
@@ -11394,16 +11527,19 @@ static void d3d12_command_list_copy_texture_region(struct d3d12_command_list *li
 
         if (info->needs_conversion)
         {
+            const bool widened = vkd3d_format_is_widened(dst_resource->format);
             struct vkd3d_format_footprint footprint;
             VkDeviceSize scratch_buffer_size;
             VkExtent3D extent;
 
-            /* Assumes that the D3D format has the same block size as the Vulkan format */
+            /* Assumes that the D3D format has the same block size as the Vulkan format, unless it is widened */
             footprint = vkd3d_format_footprint_for_plane(dst_resource->format,
                     d3d12_plane_index_from_vk_aspect(region.imageSubresource.aspectMask));
+            if (widened)
+                footprint.block_byte_count = vkd3d_format_stored_block_byte_count(dst_resource->format);
 
             extent = info->copy.buffer_image.imageExtent;
-            scratch_buffer_size = footprint.block_byte_count * extent.width * extent.height * extent.depth;
+            scratch_buffer_size = (VkDeviceSize)footprint.block_byte_count * extent.width * extent.height * extent.depth;
 
             if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
                     VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE, scratch_buffer_size, 16, ~0u, &scratch))
@@ -11412,7 +11548,10 @@ static void d3d12_command_list_copy_texture_region(struct d3d12_command_list *li
                 return;
             }
 
-            d3d12_command_list_copy_buffer_to_scratch_compute(list, info, &scratch, src_resource);
+            if (widened)
+                d3d12_command_list_widen_buffer_to_scratch(list, info, &scratch, src_resource);
+            else
+                d3d12_command_list_copy_buffer_to_scratch_compute(list, info, &scratch, src_resource);
 
             /* Scratch memory will be tightly packed */
             copy_info.srcBuffer = scratch.buffer;
@@ -17506,7 +17645,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewUint(d3
         args.clear_dxgi_format = uint_format->dxgi_format;
 
         args.heap_index = d3d12_command_list_allocate_meta_buffer_view(list,
-                args.u.buffer.va, args.u.buffer.range, uint_format->vk_format,
+                args.u.buffer.va, args.u.buffer.range, uint_format->vk_buffer_format,
                 VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
         args.use_heap = args.heap_index != UINT32_MAX;
 
@@ -17680,7 +17819,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewFloat(d
     else
     {
         args.heap_index = d3d12_command_list_allocate_meta_buffer_view(list,
-                args.u.buffer.va, args.u.buffer.range, clear_format->vk_format,
+                args.u.buffer.va, args.u.buffer.range, clear_format->vk_buffer_format,
                 VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
         args.use_heap = args.heap_index != UINT32_MAX;
 

@@ -5027,15 +5027,30 @@ struct vkd3d_copy_buffer_to_image_args
     uint32_t row_pitch;
 };
 
+struct vkd3d_copy_rgb32_texels_args
+{
+    uint64_t dst_va;
+    uint64_t src_va;
+    VkExtent3D extent;
+    uint32_t dst_texel_words;
+    uint32_t dst_row_words;
+    uint32_t dst_slice_words;
+    uint32_t src_texel_words;
+    uint32_t src_row_words;
+    uint32_t src_slice_words;
+};
+
 struct vkd3d_copy_buffer_image_ops
 {
     VkDescriptorSetLayout vk_set_layout_d24_to_buffer;
 
     VkPipelineLayout vk_pipeline_layout_d24_to_buffer;
     VkPipelineLayout vk_pipeline_layout_buffer_to_d24;
+    VkPipelineLayout vk_pipeline_layout_rgb32_texels;
 
     VkPipeline vk_pipeline_buffer_to_d24;
     VkPipeline vk_pipeline_d24_to_buffer;
+    VkPipeline vk_pipeline_rgb32_texels;
 };
 
 enum vkd3d_resolve_image_path
@@ -6998,6 +7013,8 @@ struct vkd3d_format
     enum vkd3d_format_type type;
     bool is_emulated;
     const struct vkd3d_format_footprint *plane_footprints;
+    /* What buffers hold. Differs from vk_format only for a format whose images are stored widened. */
+    VkFormat vk_buffer_format;
     VkImageTiling vk_image_tiling;
     /* Only includes image format features explicitly for vk_format. */
     VkFormatFeatureFlags2 vk_format_features;
@@ -7012,6 +7029,25 @@ struct vkd3d_format
     VkSampleCountFlags supported_sparse_sample_counts;
 };
 
+/* The 96-bit formats are stored in images with a fourth channel on a device which cannot make
+ * mipped or layered images of them. D3D12 reports them as textures with mips for every driver. */
+static inline bool vkd3d_format_is_widened(const struct vkd3d_format *format)
+{
+    return format->vk_buffer_format != format->vk_format;
+}
+
+static inline uint32_t vkd3d_format_stored_block_byte_count(const struct vkd3d_format *format)
+{
+    return vkd3d_format_is_widened(format) ? 4 * sizeof(uint32_t) : format->byte_count * format->block_byte_count;
+}
+
+static inline bool vkd3d_format_needs_compute_copies(const struct vkd3d_format *format)
+{
+    /* Enable compute shader path for copies that require data conversion: emulated D24 and widened formats. */
+    return ((format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) && format->is_emulated) ||
+            vkd3d_format_is_widened(format);
+}
+
 static inline size_t vkd3d_format_get_data_offset(const struct vkd3d_format *format,
         unsigned int row_pitch, unsigned int slice_pitch,
         unsigned int x, unsigned int y, unsigned int z)
@@ -7021,14 +7057,24 @@ static inline size_t vkd3d_format_get_data_offset(const struct vkd3d_format *for
             + (x / format->block_width) * format->byte_count * format->block_byte_count;
 }
 
+static inline size_t vkd3d_format_get_stored_data_offset(const struct vkd3d_format *format,
+        unsigned int row_pitch, unsigned int slice_pitch,
+        unsigned int x, unsigned int y, unsigned int z)
+{
+    return z * slice_pitch
+            + (y / format->block_height) * row_pitch
+            + (x / format->block_width) * vkd3d_format_stored_block_byte_count(format);
+}
+
 static inline bool vkd3d_format_is_compressed(const struct vkd3d_format *format)
 {
     return format->block_byte_count != 1;
 }
 
-void vkd3d_format_copy_data(const struct vkd3d_format *format, const uint8_t *src,
-        unsigned int src_row_pitch, unsigned int src_slice_pitch, uint8_t *dst, unsigned int dst_row_pitch,
-        unsigned int dst_slice_pitch, unsigned int w, unsigned int h, unsigned int d);
+/* Between the application's layout and that of a staging copy, whose blocks are as the image stores them. */
+void vkd3d_format_copy_data(const struct vkd3d_format *format, const uint8_t *src, unsigned int src_block_size,
+        unsigned int src_row_pitch, unsigned int src_slice_pitch, uint8_t *dst, unsigned int dst_block_size,
+        unsigned int dst_row_pitch, unsigned int dst_slice_pitch, unsigned int w, unsigned int h, unsigned int d);
 
 const struct vkd3d_format *vkd3d_get_format(const struct d3d12_device *device,
         DXGI_FORMAT dxgi_format, bool depth_stencil);

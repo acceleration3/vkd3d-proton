@@ -1,0 +1,47 @@
+#version 450
+
+#extension GL_EXT_buffer_reference : enable
+
+/* Moves 96-bit texels between a buffer laid out as the application describes it and one laid out
+ * as the image that stores them with a fourth channel. */
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4)
+writeonly buffer dst_data_t
+{
+    uint data[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4)
+readonly buffer src_data_t
+{
+    uint data[];
+};
+
+layout(push_constant)
+uniform args_t
+{
+    dst_data_t dst_buffer;
+    src_data_t src_buffer;
+    uvec3 extent;
+    uint dst_texel_words;
+    uint dst_row_words;
+    uint dst_slice_words;
+    uint src_texel_words;
+    uint src_row_words;
+    uint src_slice_words;
+} args;
+
+void main()
+{
+    uvec3 texel = gl_GlobalInvocationID;
+
+    if (any(greaterThanEqual(texel, args.extent)))
+        return;
+
+    uint dst_offset = texel.x * args.dst_texel_words + texel.y * args.dst_row_words + texel.z * args.dst_slice_words;
+    uint src_offset = texel.x * args.src_texel_words + texel.y * args.src_row_words + texel.z * args.src_slice_words;
+
+    for (uint i = 0u; i < args.dst_texel_words; i++)
+        args.dst_buffer.data[dst_offset + i] = i < 3u ? args.src_buffer.data[src_offset + i] : 0u;
+}

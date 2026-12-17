@@ -451,7 +451,7 @@ static HRESULT vkd3d_memory_transfer_queue_flush_locked(struct vkd3d_memory_tran
                 mip_extent = d3d12_resource_desc_get_vk_subresource_extent(&transfer->resource->desc, transfer->resource->format, &vk_subresource_layers);
 
                 subresource_layout = &transfer->resource->subresource_layouts[transfer->subresource_idx];
-                buffer_offset = subresource_layout->offset + vkd3d_format_get_data_offset(transfer->resource->format,
+                buffer_offset = subresource_layout->offset + vkd3d_format_get_stored_data_offset(transfer->resource->format,
                         subresource_layout->row_pitch, subresource_layout->depth_pitch, transfer->offset.x, transfer->offset.y, transfer->offset.z);
 
                 copy_region.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
