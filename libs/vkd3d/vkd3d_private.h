@@ -888,6 +888,8 @@ struct vkd3d_device_memory_allocation
     bool imported;
     /* accel-virt: evicted, and no longer counted in the embedder's video memory. */
     bool paged_out;
+    /* accel-virt: the embedder's budget this memory was charged to (enum vkd3d_vram_budget). */
+    uint32_t vram_budget;
 };
 
 struct vkd3d_memory_allocation
@@ -4862,9 +4864,27 @@ struct vkd3d_vram_gate
     int (*take_host)(void *account, uint64_t bytes);
     void (*give_host)(void *account, uint64_t bytes);
     int (*relief_wanted)(void *account);
+    /* The embedder names the budget of a take from the memory type and the pool the memory is for, and takes it
+     * there; a give names the budget the take was charged to. */
+    int (*take_as)(void *account, uint32_t memory_type, uint32_t pool, uint64_t bytes, uint32_t *budget);
+    void (*give_to)(void *account, uint32_t budget, uint64_t bytes);
     void (*page_out)(void *account, uint64_t bytes);
     int (*page_in)(void *account, uint64_t bytes);
     void (*drop_paged)(void *account, uint64_t bytes);
+};
+
+/* The pool a take is for, numbered as D3D12_MEMORY_POOL, and the budget the embedder answers. */
+enum vkd3d_vram_pool
+{
+    VKD3D_VRAM_POOL_SYSTEM = 1,
+    VKD3D_VRAM_POOL_VIDEO = 2,
+};
+
+enum vkd3d_vram_budget
+{
+    VKD3D_VRAM_BUDGET_VIDEO = 0,
+    VKD3D_VRAM_BUDGET_HOST = 1,
+    VKD3D_VRAM_BUDGET_NONE = 2,
 };
 
 extern const struct vkd3d_vram_gate *vkd3d_vram_gate;
@@ -6615,27 +6635,6 @@ UINT d3d12_determine_shading_rate_image_tile_size(struct d3d12_device *device);
 bool d3d12_device_supports_required_subgroup_size_for_stage(
         struct d3d12_device *device, VkShaderStageFlagBits stage);
 bool d3d12_device_supports_workgraphs(const struct d3d12_device *device);
-
-/* accel-virt: whether memory of this type is video memory to the embedder's ledger. Where every heap is device
- * local the video memory is the host's RAM, and the memory an application maps there (upload, readback) is system
- * memory to it as on a GPU with memory of its own: counted as video memory, an application that had filled the video
- * memory was refused the buffer it reads it through. */
-static inline bool d3d12_device_memory_type_is_video(const struct d3d12_device *device, uint32_t type_index)
-{
-    VkMemoryPropertyFlags flags = device->memory_properties.memoryTypes[type_index].propertyFlags;
-    uint32_t i;
-
-    if (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-        return false;
-    if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-        return true;
-    for (i = 0; i < device->memory_properties.memoryHeapCount; i++)
-    {
-        if (!(device->memory_properties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
-            return true;
-    }
-    return false;
-}
 
 /* accel-virt: the embedder counts memory an application evicted apart from memory in use on every device. Only a
  * driver that pages device memory is also told its priority. */

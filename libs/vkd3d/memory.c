@@ -944,11 +944,8 @@ void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_de
         ;
     else if (device->memory_info.vram_account && allocation->paged_out)
         vkd3d_vram_gate->drop_paged(device->memory_info.vram_account, allocation->size);
-    else if (device->memory_info.vram_account &&
-            d3d12_device_memory_type_is_video(device, allocation->vk_memory_type))
-        vkd3d_vram_gate->give(device->memory_info.vram_account, allocation->size);
     else if (device->memory_info.vram_account)
-        vkd3d_vram_gate->give_host(device->memory_info.vram_account, allocation->size);
+        vkd3d_vram_gate->give_to(device->memory_info.vram_account, allocation->vram_budget, allocation->size);
 
     rebar_budget = !!(device->memory_info.rebar_budget_mask & (1u << allocation->vk_memory_type));
 
@@ -1015,8 +1012,9 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
     VkDeviceSize *type_current, heap_size;
     VkMemoryAllocateInfo allocate_info;
     bool rebar_budget, can_fallback_sysmem;
-    bool vram_gated;
-    bool host_gated;
+    uint32_t vram_budget = VKD3D_VRAM_BUDGET_VIDEO;
+    uint32_t vram_pool;
+    bool gated;
     VkResult vr;
 
     vkd3d_vram_refused = false;
@@ -1139,25 +1137,26 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
                     allocate_info.allocationSize, device->device_info.vulkan_1_1_properties.maxMemoryAllocationSize);
         }
 
-        vram_gated = memory_info->vram_account && !vkd3d_memory_imported &&
-                d3d12_device_memory_type_is_video(device, candidate_type_index);
-        host_gated = memory_info->vram_account && !vkd3d_memory_imported && !vram_gated;
+        /* accel-virt: the embedder names the budget. Memory of a type the host can map is what an application
+         * stages and reads back through, which is what system memory is for. */
+        gated = memory_info->vram_account && !vkd3d_memory_imported;
+        vram_pool = (memory_props->memoryTypes[candidate_type_index].propertyFlags &
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? VKD3D_VRAM_POOL_SYSTEM : VKD3D_VRAM_POOL_VIDEO;
+        vram_budget = VKD3D_VRAM_BUDGET_VIDEO;
 
-        if (host_gated && !vkd3d_vram_gate->take_host(memory_info->vram_account, size))
+        if (gated && !vkd3d_vram_gate->take_as(memory_info->vram_account, candidate_type_index,
+                vram_pool, size, &vram_budget))
         {
-            ERR("System memory allocation of %"PRIu64" KiB refused: over the VM's host memory budget (%"PRIu64" MiB free).\n",
-                    size / 1024, vkd3d_vram_gate->free_bytes(memory_info->vram_account) >> 20);
-            vkd3d_vram_refused = true;
-            if (rebar_budget && respect_budget)
-                pthread_mutex_unlock(&memory_info->budget_lock);
-            return E_OUTOFMEMORY;
-        }
-
-        if (vram_gated && !vkd3d_vram_gate->take(memory_info->vram_account, size))
-        {
-            ERR("Device-local allocation of %"PRIu64" KiB refused: over the guest's video memory cap (%"PRIu64" MiB free of %"PRIu64" MiB).\n",
-                    size / 1024, vkd3d_vram_gate->free_bytes(memory_info->vram_account) >> 20,
-                    vkd3d_vram_gate->cap(memory_info->vram_account) >> 20);
+            if (vram_budget == VKD3D_VRAM_BUDGET_HOST)
+                ERR("System memory allocation of %"PRIu64" KiB refused: over the VM's host memory budget (%"PRIu64" MiB free).\n",
+                        size / 1024, vkd3d_vram_gate->free_bytes(memory_info->vram_account) >> 20);
+            else if (vram_budget == VKD3D_VRAM_BUDGET_VIDEO)
+                ERR("Device-local allocation of %"PRIu64" KiB refused: over the guest's video memory cap (%"PRIu64" MiB free of %"PRIu64" MiB).\n",
+                        size / 1024, vkd3d_vram_gate->free_bytes(memory_info->vram_account) >> 20,
+                        vkd3d_vram_gate->cap(memory_info->vram_account) >> 20);
+            else
+                ERR("Allocation of %"PRIu64" KiB from memory type %u refused: the embedder's memory gate names no budget for it.\n",
+                        size / 1024, candidate_type_index);
             vkd3d_vram_refused = true;
             if (rebar_budget && respect_budget)
                 pthread_mutex_unlock(&memory_info->budget_lock);
@@ -1173,10 +1172,8 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
 
         ERR("vkAllocateMemory of %"PRIu64" KiB failed: %d.\n", size / 1024, vr);
 
-        if (vram_gated)
-            vkd3d_vram_gate->give(memory_info->vram_account, size);
-        if (host_gated)
-            vkd3d_vram_gate->give_host(memory_info->vram_account, size);
+        if (gated)
+            vkd3d_vram_gate->give_to(memory_info->vram_account, vram_budget, size);
 
         if (rebar_budget && respect_budget)
             pthread_mutex_unlock(&memory_info->budget_lock);
@@ -1243,6 +1240,7 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
     allocation->size = size;
     allocation->imported = vkd3d_memory_imported;
     allocation->paged_out = false;
+    allocation->vram_budget = vram_budget;
     return S_OK;
 }
 
@@ -1253,8 +1251,7 @@ void vkd3d_page_out_device_memory(struct d3d12_device *device, struct vkd3d_devi
     void *account = device->memory_info.vram_account;
 
     if (!account || !vkd3d_vram_gate || allocation->imported || allocation->paged_out ||
-            allocation->vk_memory == VK_NULL_HANDLE ||
-            !d3d12_device_memory_type_is_video(device, allocation->vk_memory_type))
+            allocation->vk_memory == VK_NULL_HANDLE || allocation->vram_budget != VKD3D_VRAM_BUDGET_VIDEO)
         return;
     vkd3d_vram_gate->page_out(account, allocation->size);
     allocation->paged_out = true;
