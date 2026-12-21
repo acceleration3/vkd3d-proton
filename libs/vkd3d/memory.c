@@ -1137,11 +1137,12 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
                     allocate_info.allocationSize, device->device_info.vulkan_1_1_properties.maxMemoryAllocationSize);
         }
 
-        /* accel-virt: the embedder names the budget. Memory of a type the host can map is what an application
-         * stages and reads back through, which is what system memory is for. */
+        /* accel-virt: the embedder names the budget. Memory requested as host-visible is what an application
+         * stages and reads back through, which is what system memory is for. The pool comes from the requested
+         * flags, not from the type chosen: where every memory type is host-visible (Intel UHD 600, lavapipe), a
+         * default heap gets a host-visible type and is still video memory, as the guest counted it. */
         gated = memory_info->vram_account && !vkd3d_memory_imported;
-        vram_pool = (memory_props->memoryTypes[candidate_type_index].propertyFlags &
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? VKD3D_VRAM_POOL_SYSTEM : VKD3D_VRAM_POOL_VIDEO;
+        vram_pool = (type_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? VKD3D_VRAM_POOL_SYSTEM : VKD3D_VRAM_POOL_VIDEO;
         vram_budget = VKD3D_VRAM_BUDGET_VIDEO;
 
         if (gated && !vkd3d_vram_gate->take_as(memory_info->vram_account, candidate_type_index,
